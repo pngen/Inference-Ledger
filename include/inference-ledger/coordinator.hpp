@@ -61,7 +61,10 @@ class Coordinator {
  private:
   struct Conn {
     std::shared_ptr<FramedSocket> sock;
+    // Registration state: written only by the accounting thread, under
+    // conns_mu_.
     WorkerId worker{};
+    WorkerBootId boot{};
     bool registered = false;
   };
 
@@ -70,10 +73,16 @@ class Coordinator {
   void accounting_loop();
 
   void handle_registration(Conn& conn, const RegisterMsg& reg);
-  void handle_event(Conn& conn, const LedgerEntry& e);
-  void handle_worker_lost(const WorkerId& worker);
+  // conn is null for an event queued with enqueue_event().
+  void handle_event(Conn* conn, const LedgerEntry& e);
+  void handle_worker_lost(Conn& conn);
+  // Called with state_mu_ held.
+  AppendResult append_request_start(const LedgerEntry& e);
+  void roll_authority();
 
   struct WorkItem {
+    // WorkerLost: the connection ended; the accounting thread decides whether
+    // that loses a registered worker.
     enum class Kind { Event, Register, WorkerLost } kind = Kind::Event;
     std::shared_ptr<Conn> conn;
     LedgerEntry entry{};
@@ -86,6 +95,8 @@ class Coordinator {
   mutable std::mutex state_mu_;
   AuthorityState authority_;
   std::set<RequestId> in_flight_;  // requests with an open RequestStart
+  // Boots a newer boot of the same worker replaced; they never register again.
+  std::map<WorkerId, std::set<WorkerBootId>> retired_boots_;
 
   TcpServer server_;
   std::atomic<bool> running_{false};
@@ -94,6 +105,7 @@ class Coordinator {
 
   mutable std::mutex conns_mu_;
   std::vector<std::shared_ptr<Conn>> all_conns_;
+  std::vector<std::thread> readers_;  // one per accepted connection
 
   std::mutex q_mu_;
   std::condition_variable q_cv_;

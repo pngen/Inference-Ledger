@@ -1,8 +1,32 @@
 #include "inference-ledger/coordinator.hpp"
 
+#include <optional>
 #include <utility>
 
 namespace iledger {
+
+namespace {
+
+// A request's value in one of the AuthorityState maps, if it has one.
+template <typename Map>
+std::optional<typename Map::mapped_type> saved_value(const Map& m,
+                                                     const RequestId& r) {
+  const auto it = m.find(r);
+  if (it == m.end()) return std::nullopt;
+  return it->second;
+}
+
+template <typename Map>
+void put_back(Map& m, const RequestId& r,
+              const std::optional<typename Map::mapped_type>& v) {
+  if (v) {
+    m[r] = *v;
+  } else {
+    m.erase(r);
+  }
+}
+
+}  // namespace
 
 Coordinator::Coordinator(LedgerId ledger_id)
     : ledger_id_(ledger_id), ledger_(ledger_id) {
@@ -25,18 +49,30 @@ bool Coordinator::start(std::uint16_t port, std::string& err) {
 }
 
 void Coordinator::stop() {
-  stop_requested_.store(true);
+  {
+    // Set under the queue lock: otherwise the accounting thread can test its
+    // wait predicate, miss the flag and the notification, and block for good.
+    std::lock_guard<std::mutex> lk(q_mu_);
+    stop_requested_.store(true);
+  }
   running_.store(false);
   server_.close();
-  // Close every open connection so blocking reads return.
+  // Once the accept thread has finished, no connection is added.
+  if (accept_thread_.joinable()) accept_thread_.join();
+  // Close every open connection so blocking reads return, then wait for the
+  // reader threads: they use this coordinator until they return.
+  std::vector<std::thread> readers;
   {
     std::lock_guard<std::mutex> lk(conns_mu_);
     for (const auto& c : all_conns_) {
       if (c->sock) c->sock->close();
     }
+    readers.swap(readers_);
+  }
+  for (auto& t : readers) {
+    if (t.joinable()) t.join();
   }
   q_cv_.notify_all();
-  if (accept_thread_.joinable()) accept_thread_.join();
   if (accounting_thread_.joinable()) accounting_thread_.join();
 }
 
@@ -94,11 +130,9 @@ void Coordinator::accept_loop() {
     auto conn = std::make_shared<Conn>();
     conn->sock = std::make_shared<FramedSocket>();
     conn->sock->adopt(raw);
-    {
-      std::lock_guard<std::mutex> lk(conns_mu_);
-      all_conns_.push_back(conn);
-    }
-    std::thread([this, conn] { read_loop(conn); }).detach();
+    std::lock_guard<std::mutex> lk(conns_mu_);
+    all_conns_.push_back(conn);
+    readers_.emplace_back([this, conn] { read_loop(conn); });
   }
 }
 
@@ -107,14 +141,13 @@ void Coordinator::read_loop(std::shared_ptr<Conn> conn) {
     Message msg;
     std::string err;
     if (!conn->sock->recv_message(msg, err)) {
-      // Worker loss (disconnect) or error.
-      if (conn->registered) {
-        WorkItem w;
-        w.kind = WorkItem::Kind::WorkerLost;
-        w.conn = conn;
-        w.reg.worker = conn->worker;
-        enqueue(std::move(w));
-      }
+      // Disconnect or error. Whether that loses a registered worker is decided
+      // by the accounting thread, after this connection's earlier messages
+      // (its Register may still be queued).
+      WorkItem w;
+      w.kind = WorkItem::Kind::WorkerLost;
+      w.conn = conn;
+      enqueue(std::move(w));
       return;  // signal and consume; this thread is done with this connection
     }
     switch (msg.type) {
@@ -160,59 +193,149 @@ void Coordinator::accounting_loop() {
     if (w.kind == WorkItem::Kind::Register) {
       handle_registration(*w.conn, w.reg);
     } else if (w.kind == WorkItem::Kind::Event) {
-      handle_event(*w.conn, w.entry);
+      handle_event(w.conn.get(), w.entry);
     } else if (w.kind == WorkItem::Kind::WorkerLost) {
-      handle_worker_lost(w.reg.worker);
+      handle_worker_lost(*w.conn);
     }
   }
 }
 
 void Coordinator::handle_registration(Conn& conn, const RegisterMsg& reg) {
+  bool retired = false;
+  bool replaces_boot = false;
+  {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    const auto r = retired_boots_.find(reg.worker);
+    retired = r != retired_boots_.end() && r->second.count(reg.boot) != 0;
+    if (!retired) {
+      const auto cur = authority_.worker_boot.find(reg.worker);
+      if (cur != authority_.worker_boot.end() && cur->second != reg.boot) {
+        // A new boot of a known worker: the old boot is gone for good.
+        retired_boots_[reg.worker].insert(cur->second);
+        replaces_boot = true;
+      }
+      authority_.worker_boot[reg.worker] = reg.boot;
+    }
+  }
+  if (replaces_boot) {
+    // Connections still registered under the old boot no longer speak for
+    // the worker. If one is open, the old boot's loss has not been handled
+    // yet: roll now, before the new boot is acknowledged.
+    bool old_boot_open = false;
+    {
+      std::lock_guard<std::mutex> lk(conns_mu_);
+      for (const auto& c : all_conns_) {
+        if (c->registered && c->worker == reg.worker) {
+          c->registered = false;
+          old_boot_open = true;
+        }
+      }
+    }
+    if (old_boot_open) roll_authority();
+  }
+  if (!retired) {
+    std::lock_guard<std::mutex> lk(conns_mu_);
+    conn.worker = reg.worker;
+    conn.boot = reg.boot;
+    conn.registered = true;
+  }
   CoordinatorEpoch epoch;
   AccountingGeneration ag;
   {
     std::lock_guard<std::mutex> lk(state_mu_);
-    authority_.worker_boot[reg.worker] = reg.boot;
     epoch = authority_.epoch;
     ag = authority_.accounting_generation;
   }
-  conn.worker = reg.worker;
-  conn.registered = true;
   Message ack;
   ack.type = MessageType::RegisterAck;
-  ack.reg_ack.ok = true;
+  ack.reg_ack.ok = !retired;
   ack.reg_ack.epoch = epoch;
   ack.reg_ack.accounting_generation = ag;
-  ack.reg_ack.reason = "registered";
+  ack.reg_ack.reason = retired ? "stale worker boot" : "registered";
   std::string err;
   conn.sock->send_message(ack, err);
 }
 
-void Coordinator::handle_event(Conn& conn, const LedgerEntry& e) {
+AppendResult Coordinator::append_request_start(const LedgerEntry& e) {
+  // A RequestStart adopts the request authority it carries, but only
+  // forward: never back to an older request or attempt generation, nor to
+  // another attempt of the current one. A start the ledger does not store
+  // leaves the request's authority and rolled flag exactly as they were.
+  const RequestId& r = e.request;
+  const auto prior_rg = saved_value(authority_.request_generation, r);
+  const auto prior_attempt = saved_value(authority_.current_attempt, r);
+  const auto prior_atg = saved_value(authority_.attempt_generation, r);
+  const auto prior_rolled = saved_value(authority_.request_rolled, r);
+  if (prior_rg) {
+    const AuthorityEnvelope& a = e.authority;
+    const AttemptGeneration cur_atg = prior_atg.value_or(AttemptGeneration{});
+    const bool newer =
+        a.request_generation > *prior_rg ||
+        (a.request_generation == *prior_rg && a.attempt_generation > cur_atg);
+    const bool same = a.request_generation == *prior_rg &&
+                      a.attempt_generation == cur_atg &&
+                      a.attempt == prior_attempt.value_or(AttemptId{});
+    if (!newer && !same) {
+      return {AppendStatus::Stale,
+              authority_verdict_name(AuthorityVerdict::StaleGeneration)};
+    }
+  }
+  authority_.request_generation[r] = e.authority.request_generation;
+  authority_.current_attempt[r] = e.authority.attempt;
+  authority_.attempt_generation[r] = e.authority.attempt_generation;
+  authority_.request_rolled[r] = false;
+  const AppendResult ar = ledger_.append(e);
+  if (ar.status != AppendStatus::Accepted) {
+    put_back(authority_.request_generation, r, prior_rg);
+    put_back(authority_.current_attempt, r, prior_attempt);
+    put_back(authority_.attempt_generation, r, prior_atg);
+    put_back(authority_.request_rolled, r, prior_rolled);
+  }
+  return ar;
+}
+
+void Coordinator::handle_event(Conn* conn, const LedgerEntry& e) {
   AppendResult ar;
   {
     std::lock_guard<std::mutex> lk(state_mu_);
     if (e.event_kind == EventKind::RequestStart) {
-      authority_.request_generation[e.request] = e.authority.request_generation;
-      authority_.current_attempt[e.request] = e.authority.attempt;
-      authority_.attempt_generation[e.request] = e.authority.attempt_generation;
-      authority_.request_rolled[e.request] = false;
+      ar = append_request_start(e);
+    } else {
+      ar = ledger_.append(e);
     }
-    ar = ledger_.append(e);
     if (ar.status == AppendStatus::Accepted) {
       if (e.event_kind == EventKind::RequestStart) in_flight_.insert(e.request);
       else if (e.event_kind == EventKind::RequestEnd) in_flight_.erase(e.request);
     }
   }
+  if (conn == nullptr) return;  // queued by enqueue_event(): nobody to ack
   Message ack;
   ack.type = MessageType::EventAck;
   ack.event_ack.status = ar.status;
   ack.event_ack.reason = ar.reason;
   std::string err;
-  conn.sock->send_message(ack, err);
+  conn->sock->send_message(ack, err);
 }
 
-void Coordinator::handle_worker_lost(const WorkerId& worker) {
+void Coordinator::handle_worker_lost(Conn& conn) {
+  // Only the loss of a worker's current registration rolls authority. A
+  // connection that never registered, or whose boot a newer registration
+  // has replaced (that registration rolled), is just closed.
+  bool current = false;
+  if (conn.registered) {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    const auto it = authority_.worker_boot.find(conn.worker);
+    current = it != authority_.worker_boot.end() && it->second == conn.boot;
+  }
+  {
+    std::lock_guard<std::mutex> lk(conns_mu_);
+    conn.registered = false;
+    if (conn.sock) conn.sock->close();
+  }
+  if (current) roll_authority();
+}
+
+void Coordinator::roll_authority() {
   // Roll authority so any in-flight event from the lost worker's old boot is
   // rejected as stale. Mark all in-flight requests as rolled until a fresh
   // RequestStart adopts new authority.
@@ -221,13 +344,13 @@ void Coordinator::handle_worker_lost(const WorkerId& worker) {
     for (const auto& req : in_flight_) authority_.request_rolled[req] = true;
   }
   advance_epoch();
-  // Gather surviving sockets under the connection lock, release, then send.
+  // Gather every registered connection (another connection of the same
+  // worker included) under the connection lock, release, then send.
   std::vector<std::shared_ptr<FramedSocket>> targets;
   {
     std::lock_guard<std::mutex> lk(conns_mu_);
     for (const auto& c : all_conns_) {
       if (!c->registered) continue;
-      if (c->worker == worker) continue;
       targets.push_back(c->sock);
     }
   }

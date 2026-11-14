@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,14 @@ void check(cudaError_t e, const char* what) {
     std::cerr << "CUDA error " << what << ": " << cudaGetErrorString(e) << "\n";
     std::exit(1);
   }
+}
+
+// What the driver currently has at p: cudaMemoryTypeDevice while a cudaMalloc
+// allocation is live there, cudaMemoryTypeUnregistered once it is freed.
+cudaMemoryType pointer_type(const void* p) {
+  cudaPointerAttributes a{};
+  check(cudaPointerGetAttributes(&a, p), "cudaPointerGetAttributes");
+  return a.type;
 }
 
 constexpr int kVec = 4096;
@@ -312,17 +321,28 @@ int main() {
 
   // ---------------- baseline cleanup ----------------
   // free request temporaries (x, out) and the persistent workspace/kv.
+  // Every allocation must be live before its cudaFree and released after it.
+  // cudaMemGetInfo reports free memory for the whole device, which other
+  // processes on the GPU change at any time, so it is printed but does not
+  // decide the baseline.
+  const void* const allocs[] = {x, out, kv, w};
+  const int n_allocs = static_cast<int>(std::size(allocs));
+  int live = 0;
+  for (const void* p : allocs) live += (pointer_type(p) == cudaMemoryTypeDevice) ? 1 : 0;
   check(cudaFree(x), "cudaFree x"); net_allocs--;
   check(cudaFree(out), "cudaFree out"); net_allocs--;
   check(cudaFree(kv), "cudaFree kv"); net_allocs--;
   check(cudaFree(w), "cudaFree w"); net_allocs--;
+  int released = 0;
+  for (const void* p : allocs) {
+    released += (pointer_type(p) == cudaMemoryTypeUnregistered) ? 1 : 0;
+  }
 
   std::size_t free1 = 0, total1 = 0;
   check(cudaMemGetInfo(&free1, &total1), "MemGetInfo-after");
-  const bool baseline = (net_allocs == 0) &&
-                        std::fabs(static_cast<double>(free0) - static_cast<double>(free1)) <
-                            (16.0 * 1024.0 * 1024.0);
-  std::cout << "baseline: net_allocs=" << net_allocs
+  const bool baseline = (net_allocs == 0) && live == n_allocs && released == n_allocs;
+  std::cout << "baseline: net_allocs=" << net_allocs << " live=" << live
+            << " released=" << released << "/" << n_allocs
             << " free(mib) before=" << (free0 >> 20)
             << " after=" << (free1 >> 20) << " -> "
             << (baseline ? "PASS" : "FAIL") << "\n";

@@ -68,8 +68,12 @@ TEST(concurrency_snapshot_during_mutation) {
   std::vector<std::thread> writers;
   for (int t = 0; t < 4; ++t) {
     writers.emplace_back([&ledger, &stop, t, kPerThread] {
+      // Each writer appends at most its own block of kPerThread ids. Unbounded,
+      // the ledger kept growing for as long as the snapshots took while every
+      // snapshot copied all of it: under CPU load a run grew to tens of GB.
+      const std::uint64_t end = static_cast<std::uint64_t>(t + 1) * kPerThread;
       std::uint64_t id = static_cast<std::uint64_t>(t) * kPerThread;
-      while (!stop.load()) {
+      while (!stop.load() && id < end) {
         LedgerEntry e = r_ev(LedgerEntryId{id++, 1}, EventKind::Decode,
                              ResourceKind::Compute, 8, Unit::Count, true,
                              1000, 1200,

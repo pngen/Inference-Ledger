@@ -93,6 +93,7 @@ add_executable(iledger_tests
   tests/test_persistence.cpp
   tests/test_property.cpp
   tests/test_concurrency.cpp
+  tests/test_regression.cpp
 )
 target_link_libraries(iledger_tests PRIVATE inference_ledger)
 iledger_set_defaults(iledger_tests)
