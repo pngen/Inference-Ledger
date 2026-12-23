@@ -11,6 +11,7 @@
 // Apache License 2.0. Copyright 2026 Summon Software Labs.
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -63,8 +64,8 @@ struct SharedAllocation {
   }
   bool reconciles() const {
     const double diff = (member_sum() + unallocated_overhead) - total;
-    const double scale = (total > 0.0) ? total : 1.0;
-    return diff < 1e-9 * scale && diff > -1e-9 * scale;
+    const double tolerance = 1e-9 * std::fabs(total);
+    return diff <= tolerance && diff >= -tolerance;
   }
 };
 

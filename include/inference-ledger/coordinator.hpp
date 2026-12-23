@@ -20,6 +20,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -43,8 +44,8 @@ class Coordinator {
   bool start(std::uint16_t port, std::string& err);
   void stop();
 
-  // Roll authority (epoch + accounting generation). Used on worker loss or an
-  // explicit authority adoption.
+  // Roll authority (epoch + accounting generation), as on worker loss: requests
+  // in flight need a fresh attempt, and every registered worker is told.
   void advance_epoch();
 
   // Register a request authority (used internally on RequestStart and exposed
@@ -105,7 +106,11 @@ class Coordinator {
 
   mutable std::mutex conns_mu_;
   std::vector<std::shared_ptr<Conn>> all_conns_;
-  std::vector<std::thread> readers_;  // one per accepted connection
+  struct Reader {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> done;
+  };
+  std::list<Reader> readers_;  // one per open connection
 
   std::mutex q_mu_;
   std::condition_variable q_cv_;

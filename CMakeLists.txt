@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 include(CheckLanguage)
+find_package(Threads REQUIRED)
 
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
@@ -37,8 +38,12 @@ if(WIN32)
   target_link_libraries(inference_ledger PUBLIC ws2_32)
 endif()
 
+target_compile_features(inference_ledger PUBLIC cxx_std_20)
+target_link_libraries(inference_ledger PUBLIC Threads::Threads)
+
 if(MSVC)
   target_compile_options(inference_ledger PRIVATE /W4 /WX)
+  target_compile_definitions(inference_ledger PRIVATE _CRT_SECURE_NO_WARNINGS)
 else()
   target_compile_options(inference_ledger PRIVATE -Wall -Wextra -Wpedantic)
 endif()
@@ -97,6 +102,8 @@ add_executable(iledger_tests
 )
 target_link_libraries(iledger_tests PRIVATE inference_ledger)
 iledger_set_defaults(iledger_tests)
+target_compile_definitions(iledger_tests PRIVATE ILEDGER_CLI="$<TARGET_FILE:iledger>")
+add_dependencies(iledger_tests iledger)
 add_test(NAME unit_tests COMMAND iledger_tests)
 
 if(CMAKE_CUDA_COMPILER)

@@ -2,7 +2,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <map>
+#include <optional>
+#include <set>
+#include <utility>
 
 namespace iledger {
 
@@ -14,18 +18,95 @@ double sec(std::uint64_t ns) {
   return static_cast<double>(ns) / kNsPerSecond;
 }
 
-double dur_sec(const LedgerEntry& e) {
-  if (!e.has_end) return 0.0;
-  return sec(e.duration_ns());
+std::uint64_t to_count(double v) {
+  if (!(v > 0.0)) return 0;
+  const double r = std::round(v);
+  return r >= 18446744073709551615.0 ? std::numeric_limits<std::uint64_t>::max()
+                                     : static_cast<std::uint64_t>(r);
 }
+
+bool available(const LedgerEntry& e) {
+  return e.quantity.provenance != Provenance::Unavailable;
+}
+
+// The seconds an entry's quantity states, if it states a time.
+std::optional<double> stated_seconds(const LedgerEntry& e) {
+  if (!available(e)) return std::nullopt;
+  if (e.quantity.unit == Unit::Seconds) return e.quantity.value;
+  if (e.quantity.unit == Unit::Nanoseconds) return e.quantity.value / kNsPerSecond;
+  return std::nullopt;
+}
+
+// An entry's duration: its interval, or the time its quantity states.
+std::optional<double> duration(const LedgerEntry& e) {
+  if (e.has_end) return sec(e.duration_ns());
+  return stated_seconds(e);
+}
+
+// One account value. Without any evidence it is unavailable, not zero, and
+// evidence that was estimated or reconstructed stays marked as such.
+struct Sum {
+  double value = 0.0;
+  bool any = false;
+  Provenance provenance = Provenance::Derived;
+  void add(double v, Provenance p) {
+    value += v;
+    any = true;
+    if (p == Provenance::Estimated) provenance = p;
+    else if (p == Provenance::Reconstructed && provenance == Provenance::Derived) provenance = p;
+  }
+  void add(const std::optional<double>& v, Provenance p) {
+    if (v) add(*v, p);
+  }
+  void into(Quantity& q) const {
+    q.value = value;
+    q.provenance = any ? provenance : Provenance::Unavailable;
+  }
+};
+
+// Active time per device. Time that several entries cover (an execution
+// interval around its prefill and decode, two entries about one decode) is
+// counted once.
+struct Busy {
+  std::map<DeviceId, std::vector<std::pair<std::uint64_t, std::uint64_t>>> spans;
+  double without_interval = 0.0;
+  bool any = false;
+
+  void add(const LedgerEntry& e) {
+    if (e.has_end) {
+      any = true;
+      if (e.end_ts_ns > e.start_ts_ns) spans[e.device].emplace_back(e.start_ts_ns, e.end_ts_ns);
+    } else if (const auto s = stated_seconds(e)) {
+      any = true;
+      without_interval += *s;
+    }
+  }
+  double seconds() const {
+    std::uint64_t ns = 0;
+    for (auto [device, v] : spans) {
+      std::sort(v.begin(), v.end());
+      std::uint64_t covered = 0;
+      for (const auto& [s, e] : v) {
+        const std::uint64_t from = std::max(s, covered);
+        if (e > from) ns += e - from;
+        covered = std::max(covered, e);
+      }
+    }
+    return sec(ns) + without_interval;
+  }
+};
 
 struct AttemptAttr {
   bool completed = false, failed = false, cancelled = false;
   std::uint64_t terminal_ns = 0;
-  double exec_s = 0.0, prefill_s = 0.0, decode_s = 0.0, gpu_s = 0.0;
-  double cpu_s = 0.0;
+  AttemptGeneration generation{};
+  std::size_t first_entry = 0;
+  Busy prefill, decode, gpu, cpu;
   double spec_rej_s = 0.0;
   std::uint64_t gen_tokens = 0;
+
+  bool open() const { return !completed && !failed && !cancelled; }
+  double exec_s() const { return gpu.seconds() + cpu.seconds(); }
 };
 
 }  // namespace
@@ -55,6 +136,8 @@ void RequestAccount::set_units() {
   allocation_peak.unit = Unit::Bytes;
   failed_attempt_work.unit = Unit::Seconds;
   cancelled_work.unit = Unit::Seconds;
+  failed_cpu_work.unit = Unit::Seconds;
+  cancelled_cpu_work.unit = Unit::Seconds;
   recomputed_work.unit = Unit::Seconds;
   reuse_avoided_work.unit = Unit::Seconds;
   reused_work.unit = Unit::Seconds;
@@ -75,140 +158,184 @@ RequestAccount reconcile_request(const std::vector<LedgerEntry>& entries,
   acc.set_units();
 
   std::map<AttemptId, AttemptAttr> attempts;
+  std::set<LedgerEntryId> seen;
+  std::vector<std::string> problems;
+  std::size_t used = 0, foreign = 0, unusable = 0;
 
-  bool has_start = false, has_end = false;
-  std::uint64_t start_ns = 0, end_ns = 0;
-  double queue_s = 0.0, batch_s = 0.0;
-  double h2d = 0.0, d2h = 0.0, node = 0.0, trans_dur = 0.0;
-  double kv_alloc = 0.0, kv_live = 0.0, kv_peak = 0.0, kv_reuse = 0.0;
-  double t_alloc = 0.0, t_live = 0.0, t_peak = 0.0, t_reuse = 0.0;
-  double model_bs = 0.0, adapter_bs = 0.0;
-  double recompute_s = 0.0, reuse_avoid = 0.0, reused = 0.0;
-  double energy_j = 0.0;
+  bool has_start = false;
+  std::uint64_t start_ns = 0;
+  Sum queue, batch, h2d, d2h, node, trans_dur;
+  Sum kv_alloc, kv_reuse, t_alloc, t_reuse;
+  Sum model_bs, adapter_bs, recompute, reuse_avoid, energy;
   std::uint64_t res_acq = 0, res_rel = 0;
   std::uint64_t spec_prop = 0, spec_acc = 0, spec_rej = 0;
   std::uint64_t retries = 0;
   std::uint64_t k_hits = 0, k_misses = 0, g_hits = 0, g_misses = 0;
   std::uint64_t c_reads = 0, c_writes = 0;
+  bool any_spec_time = false;
 
-  acc.tenant = entries.empty() ? TenantId{} : entries.front().tenant;
-  acc.workload = entries.empty() ? WorkloadId{} : entries.front().workload;
-  acc.model = entries.empty() ? ModelId{} : entries.front().model;
-  acc.model_revision = entries.empty() ? ModelRevisionId{} : entries.front().model_revision;
+  // Allocations and releases in time order, for the peaks.
+  struct Step {
+    std::uint64_t ts;
+    bool tensor;
+    double delta;
+  };
+  std::vector<Step> steps;
 
   for (const auto& e : entries) {
-    const double d = dur_sec(e);
+    if (e.request != request) {
+      ++foreign;
+      continue;
+    }
+    if (!seen.insert(e.id).second) {
+      ++acc.reconcile.duplicate_ignored;
+      continue;
+    }
+    if (used++ == 0) {
+      acc.tenant = e.tenant;
+      acc.workload = e.workload;
+      acc.model = e.model;
+      acc.model_revision = e.model_revision;
+    }
     const double val = e.quantity.value;
     const Unit u = e.quantity.unit;
-    auto& att = attempts[e.attempt];
+    const Provenance prov = e.quantity.provenance;
+    const auto d = duration(e);
+
+    // A value in a unit the account value does not have is not converted by
+    // guessing: it is left out and reported.
+    auto bytes = [&]() -> std::optional<double> {
+      if (!available(e)) return std::nullopt;
+      if (u == Unit::Bytes) return val;
+      ++unusable;
+      return std::nullopt;
+    };
+    auto count = [&]() -> std::uint64_t {
+      if (!available(e)) return 0;
+      if (u == Unit::Count) return to_count(val);
+      ++unusable;
+      return 0;
+    };
+    auto byte_seconds = [&]() -> std::optional<double> {
+      if (available(e) && u == Unit::ByteSeconds) return val;
+      const auto b = bytes();
+      if (!b || !d) return std::nullopt;
+      return *b * *d;
+    };
+
+    const auto [slot, fresh] = attempts.try_emplace(e.attempt);
+    AttemptAttr& att = slot->second;
+    if (fresh) att.first_entry = used;
+    att.generation = std::max(att.generation, e.authority.attempt_generation);
+
     switch (e.event_kind) {
-      case EventKind::RequestStart:
-        if (e.has_end) {
-          start_ns = e.end_ts_ns;
-        } else {
-          start_ns = e.start_ts_ns;
-        }
+      case EventKind::RequestStart: {
+        // The request begins with its first attempt.
+        const std::uint64_t ts = e.has_end ? e.end_ts_ns : e.start_ts_ns;
+        start_ns = has_start ? std::min(start_ns, ts) : ts;
         has_start = true;
         break;
+      }
       case EventKind::RequestEnd:
-        end_ns = e.start_ts_ns;
-        has_end = true;
         att.completed = true;
         att.terminal_ns = std::max(att.terminal_ns, e.start_ts_ns);
         break;
       case EventKind::Queue:
-        queue_s += d;
+        queue.add(d, prov);
         break;
       case EventKind::BatchWait:
-        batch_s += d;
+        batch.add(d, prov);
         break;
       case EventKind::Prefill:
-        att.prefill_s += d;
-        att.exec_s += d;
-        att.gpu_s += d;
+        att.prefill.add(e);
+        att.gpu.add(e);
         break;
       case EventKind::Decode:
-        att.decode_s += d;
-        att.exec_s += d;
-        att.gpu_s += d;
-        if (u == Unit::Count) att.gen_tokens += static_cast<std::uint64_t>(std::llround(val));
+        att.decode.add(e);
+        att.gpu.add(e);
+        if (u == Unit::Count) att.gen_tokens += count();
         break;
       case EventKind::GpuExecution:
-        att.exec_s += d;
-        att.gpu_s += d;
+        att.gpu.add(e);
         break;
       case EventKind::CpuExecution:
-        att.exec_s += d;
-        att.cpu_s += d;
+        att.cpu.add(e);
         break;
       case EventKind::SpeculationProposed:
-        spec_prop += static_cast<std::uint64_t>(std::llround(val));
+        spec_prop += count();
         break;
-      case EventKind::SpeculationAccepted:
-        spec_acc += static_cast<std::uint64_t>(std::llround(val));
-        att.gen_tokens += static_cast<std::uint64_t>(std::llround(val));
+      case EventKind::SpeculationAccepted: {
+        const std::uint64_t n = count();
+        spec_acc += n;
+        att.gen_tokens += n;
         break;
+      }
       case EventKind::SpeculationRejected:
-        spec_rej += static_cast<std::uint64_t>(std::llround(val));
-        att.spec_rej_s += d;
+        if (u == Unit::Count) spec_rej += count();
+        if (d) {
+          att.spec_rej_s += *d;
+          any_spec_time = true;
+        }
         break;
       case EventKind::KvAllocate:
-        kv_alloc += val;
-        kv_live += val;
-        kv_peak = std::max(kv_peak, kv_live);
+        if (const auto b = bytes()) {
+          kv_alloc.add(*b, prov);
+          steps.push_back({e.start_ts_ns, false, *b});
+        }
         break;
       case EventKind::KvRelease:
-        kv_live = std::max(0.0, kv_live - val);
+        if (const auto b = bytes()) steps.push_back({e.start_ts_ns, false, -*b});
         break;
       case EventKind::KvReuse:
-        kv_reuse += val;
+        kv_reuse.add(bytes(), prov);
         break;
       case EventKind::TensorAllocate:
-        t_alloc += val;
-        t_live += val;
-        t_peak = std::max(t_peak, t_live);
+        if (const auto b = bytes()) {
+          t_alloc.add(*b, prov);
+          steps.push_back({e.start_ts_ns, true, *b});
+        }
         break;
       case EventKind::TensorRelease:
-        t_live = std::max(0.0, t_live - val);
+        if (const auto b = bytes()) steps.push_back({e.start_ts_ns, true, -*b});
         break;
       case EventKind::TensorReuse:
-        t_reuse += val;
+        t_reuse.add(bytes(), prov);
         break;
       case EventKind::ModelResidency:
-        model_bs += val * d;
+        model_bs.add(byte_seconds(), prov);
         break;
       case EventKind::AdapterResidency:
-        adapter_bs += val * d;
+        adapter_bs.add(byte_seconds(), prov);
         break;
       case EventKind::KernelHit:
-        k_hits += static_cast<std::uint64_t>(std::llround(val));
+        k_hits += count();
         break;
       case EventKind::KernelMiss:
-        k_misses += static_cast<std::uint64_t>(std::llround(val));
+        k_misses += count();
         break;
       case EventKind::GraphHit:
-        g_hits += static_cast<std::uint64_t>(std::llround(val));
+        g_hits += count();
         break;
       case EventKind::GraphMiss:
-        g_misses += static_cast<std::uint64_t>(std::llround(val));
+        g_misses += count();
         break;
       case EventKind::TransferH2D:
-        h2d += val;
-        trans_dur += d;
+        h2d.add(bytes(), prov);
+        if (e.has_end) trans_dur.add(d, prov);
         break;
       case EventKind::TransferD2H:
-        d2h += val;
-        trans_dur += d;
+        d2h.add(bytes(), prov);
+        if (e.has_end) trans_dur.add(d, prov);
         break;
       case EventKind::TransferInterNode:
-        node += val;
-        trans_dur += d;
+        node.add(bytes(), prov);
+        if (e.has_end) trans_dur.add(d, prov);
         break;
       case EventKind::CacheRead:
-        c_reads += static_cast<std::uint64_t>(std::llround(val));
+        c_reads += count();
         break;
       case EventKind::CacheWrite:
-        c_writes += static_cast<std::uint64_t>(std::llround(val));
+        c_writes += count();
         break;
       case EventKind::Reserve:
         ++res_acq;
@@ -217,7 +344,7 @@ RequestAccount reconcile_request(const std::vector<LedgerEntry>& entries,
         ++res_rel;
         break;
       case EventKind::Retry:
-        retries += static_cast<std::uint64_t>(std::llround(val));
+        retries += count();
         break;
       case EventKind::Failure:
         att.failed = true;
@@ -226,15 +353,17 @@ RequestAccount reconcile_request(const std::vector<LedgerEntry>& entries,
         att.cancelled = true;
         break;
       case EventKind::Recompute:
-        recompute_s += d;
+        recompute.add(d, prov);
         break;
       case EventKind::ReuseAvoided:
-        reuse_avoid += val;
+        if (const auto s = stated_seconds(e)) reuse_avoid.add(*s, prov);
+        else if (available(e)) ++unusable;
         break;
       case EventKind::Energy:
-        // Preserve physical energy value; convert Wh to Joules when needed.
-        if (u == Unit::EnergyWh) energy_j += val * 3600.0;
-        else energy_j += val;
+        if (!available(e)) break;
+        if (u == Unit::EnergyWh) energy.add(val * 3600.0, prov);
+        else if (u == Unit::EnergyJoule) energy.add(val, prov);
+        else ++unusable;
         break;
       case EventKind::CostAdjustment:
         // handled by the pricing layer, not the physical account.
@@ -242,134 +371,154 @@ RequestAccount reconcile_request(const std::vector<LedgerEntry>& entries,
     }
   }
 
-  // Determine the winning (terminal, successful) attempt.
-  AttemptId winning;
-  bool has_winning = false;
-  std::uint64_t best_ns = 0;
-  for (const auto& kvp : attempts) {
-    const auto& a = kvp.second;
-    if (a.completed && !a.failed && !a.cancelled) {
-      if (!has_winning || a.terminal_ns >= best_ns) {
-        has_winning = true;
-        winning = kvp.first;
-        best_ns = a.terminal_ns;
+  // The attempt whose work is the request's: the one that completed it, or,
+  // while the request is still running, the latest attempt. Every other
+  // attempt was superseded and its work is waste, whether or not a failure
+  // was reported (a lost worker reports none).
+  const AttemptAttr* chosen = nullptr;
+  for (const auto& [id, a] : attempts) {
+    if (a.completed && !a.failed && !a.cancelled &&
+        (!chosen || a.terminal_ns >= chosen->terminal_ns)) {
+      chosen = &a;
+    }
+  }
+  acc.completed = chosen != nullptr;
+  if (!acc.completed && !attempts.empty()) {
+    const AttemptAttr* latest = nullptr;
+    bool any_cancelled = false;
+    for (const auto& [id, a] : attempts) {
+      if (a.cancelled && !a.failed) any_cancelled = true;
+      if (!latest || std::pair(latest->generation, latest->first_entry) <
+                         std::pair(a.generation, a.first_entry)) {
+        latest = &a;
       }
     }
-  }
-
-  if (has_winning) {
-    const auto& a = attempts[winning];
-    acc.execution_s.value = a.exec_s;
-    acc.prefill_s.value = a.prefill_s;
-    acc.decode_s.value = a.decode_s;
-    acc.gpu_active_s.value = a.gpu_s;
-    acc.cpu_active_s.value = a.cpu_s;
-    acc.generated_tokens = a.gen_tokens;
-    acc.completed = true;
-    acc.terminal_outcome = "completed";
-  } else {
-    // No successful attempt: entire request is failed or cancelled.
-    bool any_cancelled = false;
-    for (const auto& kvp : attempts) {
-      if (kvp.second.cancelled && !kvp.second.failed) any_cancelled = true;
+    if (latest->open()) {
+      chosen = latest;
+    } else {
+      acc.cancelled = any_cancelled;
+      acc.failed = !any_cancelled;
     }
-    acc.completed = false;
-    acc.cancelled = any_cancelled;
-    acc.failed = !any_cancelled;
-    acc.terminal_outcome = any_cancelled ? "cancelled" : "failed";
+  }
+  acc.terminal_outcome = attempts.empty() ? "unknown"
+                         : acc.completed  ? "completed"
+                         : acc.cancelled  ? "cancelled"
+                         : acc.failed     ? "failed"
+                                          : "incomplete";
+
+  auto put_busy = [](const Busy& b, Quantity& q) {
+    q.value = b.seconds();
+    q.provenance = b.any ? Provenance::Derived : Provenance::Unavailable;
+  };
+  if (chosen) {
+    put_busy(chosen->prefill, acc.prefill_s);
+    put_busy(chosen->decode, acc.decode_s);
+    put_busy(chosen->gpu, acc.gpu_active_s);
+    put_busy(chosen->cpu, acc.cpu_active_s);
+    acc.execution_s.value = acc.gpu_active_s.value + acc.cpu_active_s.value;
+    acc.execution_s.provenance = chosen->gpu.any || chosen->cpu.any
+                                     ? Provenance::Derived : Provenance::Unavailable;
+    acc.generated_tokens = chosen->gen_tokens;
   }
 
-  // Wasted / cancelled execution from non-winning attempts.
-  double failed_work = 0.0, cancelled_work = 0.0, spec_wasted = 0.0;
-  for (const auto& kvp : attempts) {
-    const auto& a = kvp.second;
-    if (has_winning && kvp.first == winning) continue;
-    if (a.failed) failed_work += a.exec_s;
-    if (a.cancelled) cancelled_work += a.exec_s;
+  // Every other attempt's work goes to exactly one bucket.
+  Sum failed_work, failed_cpu, cancelled_work, cancelled_cpu;
+  double spec_wasted = 0.0;
+  for (const auto& [id, a] : attempts) {
     spec_wasted += a.spec_rej_s;
+    if (&a == chosen) continue;
+    const bool was_cancelled = a.cancelled && !a.failed;
+    (was_cancelled ? cancelled_work : failed_work).add(a.exec_s(), Provenance::Derived);
+    (was_cancelled ? cancelled_cpu : failed_cpu).add(a.cpu.seconds(), Provenance::Derived);
   }
-  // Even the winning attempt can carry rejected-speculation waste.
-  if (has_winning) spec_wasted += attempts[winning].spec_rej_s;
+  failed_work.into(acc.failed_attempt_work);
+  failed_cpu.into(acc.failed_cpu_work);
+  cancelled_work.into(acc.cancelled_work);
+  cancelled_cpu.into(acc.cancelled_cpu_work);
+  acc.spec_wasted_work_s.value = spec_wasted;
+  acc.spec_wasted_work_s.provenance = any_spec_time ? Provenance::Derived : Provenance::Unavailable;
 
-  acc.wall_latency_s.value = (has_start && has_end && end_ns >= start_ns)
-                                 ? sec(end_ns - start_ns)
-                                 : 0.0;
-  acc.queue_time_s.value = queue_s;
-  acc.batch_wait_s.value = batch_s;
-  acc.h2d_bytes.value = h2d;
-  acc.d2h_bytes.value = d2h;
-  acc.inter_node_bytes.value = node;
-  acc.transfer_duration_s.value = trans_dur;
-  acc.kv_allocated.value = kv_alloc;
-  acc.kv_peak.value = kv_peak;
-  acc.kv_reuse.value = kv_reuse;
-  acc.tensor_allocated.value = t_alloc;
-  acc.tensor_peak.value = t_peak;
-  acc.tensor_reuse.value = t_reuse;
-  acc.model_byte_seconds.value = model_bs;
-  acc.adapter_byte_seconds.value = adapter_bs;
-  acc.tensor_byte_seconds.value = 0.0;
-  acc.tensor_byte_seconds.provenance = Provenance::Unavailable;
-  acc.allocation_peak.value = std::max(kv_peak, t_peak);
+  if (has_start && acc.completed) {
+    if (chosen->terminal_ns >= start_ns) {
+      acc.wall_latency_s.value = sec(chosen->terminal_ns - start_ns);
+      acc.wall_latency_s.provenance = Provenance::Derived;
+    } else {
+      problems.push_back("the request ends before it starts");
+    }
+  }
+
+  std::stable_sort(steps.begin(), steps.end(),
+                   [](const Step& a, const Step& b) { return a.ts < b.ts; });
+  double kv_live = 0.0, t_live = 0.0, kv_peak = 0.0, t_peak = 0.0, peak = 0.0;
+  bool over_release = false;
+  for (const auto& s : steps) {
+    double& live = s.tensor ? t_live : kv_live;
+    live += s.delta;
+    if (live < 0.0) {
+      over_release = true;
+      live = 0.0;
+    }
+    kv_peak = std::max(kv_peak, kv_live);
+    t_peak = std::max(t_peak, t_live);
+    peak = std::max(peak, kv_live + t_live);  // KV and tensors are live together
+  }
+  auto put_peak = [](double v, bool any, Quantity& q) {
+    q.value = v;
+    q.provenance = any ? Provenance::Derived : Provenance::Unavailable;
+  };
+  put_peak(kv_peak, kv_alloc.any, acc.kv_peak);
+  put_peak(t_peak, t_alloc.any, acc.tensor_peak);
+  put_peak(peak, kv_alloc.any || t_alloc.any, acc.allocation_peak);
+
+  queue.into(acc.queue_time_s);
+  batch.into(acc.batch_wait_s);
+  h2d.into(acc.h2d_bytes);
+  d2h.into(acc.d2h_bytes);
+  node.into(acc.inter_node_bytes);
+  trans_dur.into(acc.transfer_duration_s);
+  kv_alloc.into(acc.kv_allocated);
+  kv_reuse.into(acc.kv_reuse);
+  t_alloc.into(acc.tensor_allocated);
+  t_reuse.into(acc.tensor_reuse);
+  model_bs.into(acc.model_byte_seconds);
+  adapter_bs.into(acc.adapter_byte_seconds);
+  recompute.into(acc.recomputed_work);
+  reuse_avoid.into(acc.reuse_avoided_work);
+  energy.into(acc.energy_joules);
+  // tensor_byte_seconds and reused_work have no event kind: they stay
+  // unavailable, as set by set_units().
   acc.reservations_acquired = res_acq;
   acc.reservations_released = res_rel;
   acc.spec_proposed = spec_prop;
   acc.spec_accepted = spec_acc;
   acc.spec_rejected = spec_rej;
-  acc.spec_wasted_work_s.value = spec_wasted;
   acc.retries = retries;
-  acc.failed_attempt_work.value = failed_work;
-  acc.cancelled_work.value = cancelled_work;
-  acc.recomputed_work.value = recompute_s;
-  acc.reuse_avoided_work.value = reuse_avoid;
-  acc.reused_work.value = reused;
   acc.kernel_hits = k_hits;
   acc.kernel_misses = k_misses;
   acc.graph_hits = g_hits;
   acc.graph_misses = g_misses;
   acc.cache_reads = c_reads;
   acc.cache_writes = c_writes;
-  acc.energy_joules.value = energy_j;
 
-  // Provenance: derived from ledger entries, except where a measurement was
-  // simply not observed on this path (CPU active, peak, tensor residency).
-  const Provenance derived = Provenance::Derived;
-  acc.wall_latency_s.provenance = derived;
-  acc.queue_time_s.provenance = derived;
-  acc.execution_s.provenance = derived;
-  acc.prefill_s.provenance = derived;
-  acc.decode_s.provenance = derived;
-  acc.gpu_active_s.provenance = derived;
-  acc.cpu_active_s.provenance = attempts.empty() ? Provenance::Unavailable : derived;
-  acc.batch_wait_s.provenance = derived;
-  acc.h2d_bytes.provenance = derived;
-  acc.d2h_bytes.provenance = derived;
-  acc.inter_node_bytes.provenance = derived;
-  acc.transfer_duration_s.provenance = derived;
-  acc.kv_allocated.provenance = derived;
-  acc.kv_peak.provenance = derived;
-  acc.kv_reuse.provenance = derived;
-  acc.tensor_allocated.provenance = derived;
-  acc.tensor_peak.provenance = derived;
-  acc.tensor_reuse.provenance = derived;
-  acc.model_byte_seconds.provenance = derived;
-  acc.adapter_byte_seconds.provenance = derived;
-  acc.allocation_peak.provenance = derived;
-  acc.failed_attempt_work.provenance = derived;
-  acc.cancelled_work.provenance = derived;
-  acc.recomputed_work.provenance = derived;
-  acc.reuse_avoided_work.provenance = derived;
-  acc.reused_work.provenance = derived;
-  acc.spec_wasted_work_s.provenance = derived;
-  acc.energy_joules.provenance = energy_j > 0.0 ? derived : Provenance::Unavailable;
+  if (used == 0) problems.push_back("no entries of the request");
+  if (foreign != 0) problems.push_back(std::to_string(foreign) + " entries of other requests left out");
+  if (unusable != 0) problems.push_back(std::to_string(unusable) + " values left out for their unit");
+  if (over_release) problems.push_back("more bytes released than allocated");
+  if (res_rel > res_acq) problems.push_back("more reservations released than acquired");
+  if (spec_prop != 0 && (spec_acc > spec_prop || spec_rej > spec_prop - spec_acc))
+    problems.push_back("more speculative tokens decided than proposed");
 
   acc.attempt_count = attempts.size();
-  acc.reconcile.ok = true;
-  acc.reconcile.reason = "reconciled " + std::to_string(entries.size()) +
+  acc.reconcile.ok = problems.empty();
+  acc.reconcile.reason = "reconciled " + std::to_string(used) +
                          " entries across " + std::to_string(attempts.size()) +
                          " attempt(s)";
-  acc.reconcile.entries = entries.size();
+  for (const auto& p : problems) acc.reconcile.reason += "; " + p;
+  acc.reconcile.entries = used;
   acc.reconcile.attempts = attempts.size();
+  acc.reconcile.declared_useful_work = acc.execution_s.value;
+  acc.reconcile.declared_wasted_work =
+      acc.failed_attempt_work.value + acc.cancelled_work.value + spec_wasted;
   return acc;
 }
 

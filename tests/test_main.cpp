@@ -3,4 +3,7 @@
 // Apache License 2.0. Copyright 2026 Summon Software Labs.
 #include "framework.hpp"
 
-int main() { return ::testfw::execute(); }
+// Usage: iledger_tests [--only <case>]
+int main(int argc, char** argv) {
+  return ::testfw::execute(argc == 3 && std::string(argv[1]) == "--only" ? argv[2] : "");
+}

@@ -69,7 +69,7 @@ class Ledger {
   // Append an entry. Returns a status describing what happened.
   AppendResult append(const LedgerEntry& e) {
     std::lock_guard<std::mutex> lk(m_);
-    if (!content_is_valid(e)) return {AppendStatus::Invalid, "invalid content"};
+    if (!entry_content_is_valid(e)) return {AppendStatus::Invalid, "invalid content"};
     if (authority_ != nullptr) {
       const AuthorityVerdict v = validate_authority(e, *authority_);
       if (v != AuthorityVerdict::Accept) {
@@ -111,23 +111,6 @@ class Ledger {
   const AuthorityState* authority() const noexcept { return authority_; }
 
  private:
-  static bool content_is_valid(const LedgerEntry& e) {
-    if (!e.quantity.is_finite()) return false;
-    // Physical resource quantities must be non-negative; only explicit cost
-    // adjustments may carry a signed value.
-    bool physical = (e.resource_kind == ResourceKind::Compute ||
-                     e.resource_kind == ResourceKind::Memory ||
-                     e.resource_kind == ResourceKind::Kv ||
-                     e.resource_kind == ResourceKind::Tensor ||
-                     e.resource_kind == ResourceKind::Transfer ||
-                     e.resource_kind == ResourceKind::Residency ||
-                     e.resource_kind == ResourceKind::Cache ||
-                     e.resource_kind == ResourceKind::Energy);
-    if (physical && e.quantity.value < 0.0) return false;
-    if (e.quantity.unit == Unit::Count && !e.quantity.is_integral()) return false;
-    return true;
-  }
-
   LedgerId id_{};
   mutable std::mutex m_;
   std::deque<LedgerEntry> entries_;  // stable references; append-only

@@ -28,6 +28,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <sys/time.h>
 #include <unistd.h>
 using SOCKET = int;
 #endif
@@ -94,6 +95,11 @@ class FramedSocket {
   bool recv_message(Message& msg, std::string& err);
 
   void close();
+  // Ends the connection and wakes a thread that is blocked on it. Unlike
+  // close() it may be called while other threads use the socket.
+  void interrupt() noexcept;
+  // A send that a peer does not take within this time fails.
+  void set_send_timeout(int ms) noexcept;
   void adopt(SOCKET s) {
     if (ok()) close();
     sock_ = s;
@@ -118,6 +124,7 @@ struct TcpServer {
   bool bind_and_listen(const std::string& host, std::uint16_t port,
                        std::string& err);
   bool accept(SOCKET& out, std::string& err);
+  std::uint16_t port() const;  // the port that was bound
   void close();
 };
 

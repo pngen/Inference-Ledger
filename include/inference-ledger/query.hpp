@@ -16,6 +16,7 @@
 #include "inference-ledger/event_kind.hpp"
 #include "inference-ledger/identity.hpp"
 #include "inference-ledger/ledger_entry.hpp"
+#include "inference-ledger/pricing.hpp"
 #include "inference-ledger/request_account.hpp"
 
 namespace iledger {
@@ -69,6 +70,7 @@ struct Aggregate {
 // Compute aggregates over a set of request accounts. The costs are provided
 // per request (as a parallel vector) so the same physical aggregate can be
 // re-priced without touching the ledger.
-Aggregate aggregate_accounts(const std::vector<RequestAccount>& accounts);
+Aggregate aggregate_accounts(const std::vector<RequestAccount>& accounts,
+                             const std::vector<CostResult>& costs = {});
 
 }  // namespace iledger

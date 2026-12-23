@@ -37,8 +37,9 @@ inline void report_failure(const std::string& expr, const std::string& file,
   std::cerr << "\n";
 }
 
-inline int execute() {
+inline int execute(const std::string& only = "") {
   for (auto& tc : registry()) {
+    if (!only.empty() && tc.name != only) continue;
     const int before = failure_count();
     std::cout << "[ RUN  ] " << tc.name << "\n";
     try {

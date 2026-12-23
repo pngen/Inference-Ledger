@@ -103,6 +103,7 @@ class ByteReader {
   bool bool8(bool& out) {
     std::uint8_t v;
     if (!u8(v)) { fail(); return false; }
+    if (v > 1) { fail(); return false; }
     out = (v != 0);
     return true;
   }

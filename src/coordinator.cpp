@@ -1,11 +1,14 @@
 #include "inference-ledger/coordinator.hpp"
 
+#include <chrono>
 #include <optional>
 #include <utility>
 
 namespace iledger {
 
 namespace {
+
+constexpr int kSendTimeoutMs = 5000;
 
 // A request's value in one of the AuthorityState maps, if it has one.
 template <typename Map>
@@ -38,10 +41,11 @@ Coordinator::Coordinator(LedgerId ledger_id)
 Coordinator::~Coordinator() { stop(); }
 
 bool Coordinator::start(std::uint16_t port, std::string& err) {
+  if (accept_thread_.joinable()) { err = "already started"; return false; }
   if (!network_init(err)) return false;
   if (!server_.bind_and_listen("127.0.0.1", port, err)) return false;
-  // On Windows the bound port is what we asked for.
-  port_ = port;
+  port_ = server_.port();  // differs from the one asked for when that is 0
+  stop_requested_.store(false);
   running_.store(true);
   accept_thread_ = std::thread([this] { accept_loop(); });
   accounting_thread_ = std::thread([this] { accounting_loop(); });
@@ -61,26 +65,24 @@ void Coordinator::stop() {
   if (accept_thread_.joinable()) accept_thread_.join();
   // Close every open connection so blocking reads return, then wait for the
   // reader threads: they use this coordinator until they return.
-  std::vector<std::thread> readers;
+  std::list<Reader> readers;
   {
     std::lock_guard<std::mutex> lk(conns_mu_);
     for (const auto& c : all_conns_) {
-      if (c->sock) c->sock->close();
+      if (c->sock) c->sock->interrupt();
     }
     readers.swap(readers_);
   }
-  for (auto& t : readers) {
-    if (t.joinable()) t.join();
+  for (auto& r : readers) {
+    if (r.thread.joinable()) r.thread.join();
   }
   q_cv_.notify_all();
   if (accounting_thread_.joinable()) accounting_thread_.join();
+  std::lock_guard<std::mutex> lk(conns_mu_);
+  all_conns_.clear();
 }
 
-void Coordinator::advance_epoch() {
-  std::lock_guard<std::mutex> lk(state_mu_);
-  authority_.epoch = authority_.epoch.next();
-  authority_.accounting_generation = authority_.accounting_generation.next();
-}
+void Coordinator::advance_epoch() { roll_authority(); }
 
 void Coordinator::set_request_authority(const LedgerEntry& e) {
   std::lock_guard<std::mutex> lk(state_mu_);
@@ -125,14 +127,20 @@ void Coordinator::accept_loop() {
     std::string err;
     if (!server_.accept(raw, err)) {
       if (stop_requested_.load()) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
       continue;
     }
     auto conn = std::make_shared<Conn>();
     conn->sock = std::make_shared<FramedSocket>();
     conn->sock->adopt(raw);
+    // One accounting thread serves every worker: a worker that does not read
+    // its acknowledgements must not hold it up for good.
+    conn->sock->set_send_timeout(kSendTimeoutMs);
     std::lock_guard<std::mutex> lk(conns_mu_);
+    readers_.remove_if([](Reader& r) { if (!*r.done) return false; r.thread.join(); return true; });
     all_conns_.push_back(conn);
-    readers_.emplace_back([this, conn] { read_loop(conn); });
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    readers_.push_back({std::thread([this, conn, done] { read_loop(conn); *done = true; }), done});
   }
 }
 
@@ -201,12 +209,17 @@ void Coordinator::accounting_loop() {
 }
 
 void Coordinator::handle_registration(Conn& conn, const RegisterMsg& reg) {
-  bool retired = false;
+  bool retired = false;  // refused
+  bool other_worker = false;
   bool replaces_boot = false;
   {
     std::lock_guard<std::mutex> lk(state_mu_);
     const auto r = retired_boots_.find(reg.worker);
-    retired = r != retired_boots_.end() && r->second.count(reg.boot) != 0;
+    // A connection speaks for one worker; the one it registered first would
+    // never be reported lost.
+    other_worker = conn.registered && conn.worker != reg.worker;
+    retired = other_worker || reg.worker.is_zero() || reg.boot.is_zero() ||
+              (r != retired_boots_.end() && r->second.count(reg.boot) != 0);
     if (!retired) {
       const auto cur = authority_.worker_boot.find(reg.worker);
       if (cur != authority_.worker_boot.end() && cur->second != reg.boot) {
@@ -251,9 +264,11 @@ void Coordinator::handle_registration(Conn& conn, const RegisterMsg& reg) {
   ack.reg_ack.ok = !retired;
   ack.reg_ack.epoch = epoch;
   ack.reg_ack.accounting_generation = ag;
-  ack.reg_ack.reason = retired ? "stale worker boot" : "registered";
+  ack.reg_ack.reason = other_worker ? "the connection is registered for another worker"
+                       : retired    ? "stale worker boot"
+                                    : "registered";
   std::string err;
-  conn.sock->send_message(ack, err);
+  if (!conn.sock->send_message(ack, err)) conn.sock->interrupt();
 }
 
 AppendResult Coordinator::append_request_start(const LedgerEntry& e) {
@@ -275,7 +290,9 @@ AppendResult Coordinator::append_request_start(const LedgerEntry& e) {
     const bool same = a.request_generation == *prior_rg &&
                       a.attempt_generation == cur_atg &&
                       a.attempt == prior_attempt.value_or(AttemptId{});
-    if (!newer && !same) {
+    // After a roll the attempt that was running is lost: only a newer one
+    // brings fresh authority.
+    if (!newer && !(same && !prior_rolled.value_or(false))) {
       return {AppendStatus::Stale,
               authority_verdict_name(AuthorityVerdict::StaleGeneration)};
     }
@@ -296,7 +313,10 @@ AppendResult Coordinator::append_request_start(const LedgerEntry& e) {
 
 void Coordinator::handle_event(Conn* conn, const LedgerEntry& e) {
   AppendResult ar;
-  {
+  // A connection submits for the worker it is registered as, and for no other.
+  if (conn != nullptr && (!conn->registered || conn->worker != e.worker)) {
+    ar = {AppendStatus::Stale, authority_verdict_name(AuthorityVerdict::UnknownWorker)};
+  } else {
     std::lock_guard<std::mutex> lk(state_mu_);
     if (e.event_kind == EventKind::RequestStart) {
       ar = append_request_start(e);
@@ -314,7 +334,7 @@ void Coordinator::handle_event(Conn* conn, const LedgerEntry& e) {
   ack.event_ack.status = ar.status;
   ack.event_ack.reason = ar.reason;
   std::string err;
-  conn->sock->send_message(ack, err);
+  if (!conn->sock->send_message(ack, err)) conn->sock->interrupt();
 }
 
 void Coordinator::handle_worker_lost(Conn& conn) {
@@ -330,7 +350,9 @@ void Coordinator::handle_worker_lost(Conn& conn) {
   {
     std::lock_guard<std::mutex> lk(conns_mu_);
     conn.registered = false;
-    if (conn.sock) conn.sock->close();
+    if (conn.sock) conn.sock->interrupt();
+    // Its reader is done; the socket is closed with the last reference.
+    std::erase_if(all_conns_, [&](const std::shared_ptr<Conn>& c) { return c.get() == &conn; });
   }
   if (current) roll_authority();
 }
@@ -339,11 +361,14 @@ void Coordinator::roll_authority() {
   // Roll authority so any in-flight event from the lost worker's old boot is
   // rejected as stale. Mark all in-flight requests as rolled until a fresh
   // RequestStart adopts new authority.
+  CoordinatorEpoch epoch;
+  AccountingGeneration ag;
   {
     std::lock_guard<std::mutex> lk(state_mu_);
     for (const auto& req : in_flight_) authority_.request_rolled[req] = true;
+    epoch = authority_.epoch = authority_.epoch.next();
+    ag = authority_.accounting_generation = authority_.accounting_generation.next();
   }
-  advance_epoch();
   // Gather every registered connection (another connection of the same
   // worker included) under the connection lock, release, then send.
   std::vector<std::shared_ptr<FramedSocket>> targets;
@@ -354,20 +379,14 @@ void Coordinator::roll_authority() {
       targets.push_back(c->sock);
     }
   }
-  CoordinatorEpoch epoch;
-  AccountingGeneration ag;
-  {
-    std::lock_guard<std::mutex> slk(state_mu_);
-    epoch = authority_.epoch;
-    ag = authority_.accounting_generation;
-  }
   Message roll;
   roll.type = MessageType::Roll;
   roll.roll.epoch = epoch;
   roll.roll.accounting_generation = ag;
   for (const auto& t : targets) {
     std::string err;
-    t->send_message(roll, err);
+    // A worker that was not told would go on under the old authority.
+    if (!t->send_message(roll, err)) t->interrupt();
   }
 }
 

@@ -63,10 +63,15 @@ std::uint32_t crc32(const std::uint8_t* data, std::size_t len) {
 }
 
 bool encode_entry(const LedgerEntry& e, std::vector<std::uint8_t>& out) {
-  // Reject NaN/Inf immediately (doctrine: no fabricated precision).
+  // Reject NaN/Inf immediately (doctrine: no fabricated precision), and
+  // whatever decode_entry would not read back.
   if (!std::isfinite(e.quantity.value)) return false;
   if (is_physical_resource(e.resource_kind) && e.quantity.value < 0.0) return false;
   if (e.quantity.unit == Unit::Count && !e.quantity.is_integral()) return false;
+  if (!valid_event_kind(static_cast<std::uint8_t>(e.event_kind)) ||
+      !valid_resource_kind(static_cast<std::uint8_t>(e.resource_kind)) ||
+      !valid_unit(static_cast<std::uint8_t>(e.quantity.unit)) ||
+      !valid_provenance(static_cast<std::uint8_t>(e.quantity.provenance))) return false;
 
   ByteWriter w;
   w.u8(kCodecEndianMarker);
@@ -217,13 +222,16 @@ bool decode_entry(const std::uint8_t* data, std::size_t n, LedgerEntry& entry,
   for (std::uint32_t i = 0; i < meta_count; ++i) {
     std::string k, v;
     if (!r.string(k) || !r.string(v)) return false;
-    e.metadata.emplace(std::move(k), std::move(v));
+    // Keys are written once and in order; anything else is not our encoding.
+    if (!e.metadata.empty() && !(e.metadata.rbegin()->first < k)) return false;
+    e.metadata.emplace_hint(e.metadata.end(), std::move(k), std::move(v));
   }
   if (r.remaining() != 0) return false;  // no trailing garbage inside frame
 
   // Sanity validation on the decoded record.
   if (!std::isfinite(e.quantity.value)) return false;
   if (is_physical_resource(e.resource_kind) && e.quantity.value < 0.0) return false;
+  if (e.quantity.unit == Unit::Count && !e.quantity.is_integral()) return false;
 
   entry = std::move(e);
   consumed = total;

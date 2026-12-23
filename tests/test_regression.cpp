@@ -36,6 +36,22 @@ struct Client {
   int rolls = 0;
 };
 
+// Every run takes a port of its own, so two builds can be tested side by side.
+std::uint16_t start_on_free_port(Coordinator& c) {
+#ifdef _WIN32
+  static unsigned next = static_cast<unsigned>(GetCurrentProcessId()) * 37u;
+#else
+  static unsigned next = static_cast<unsigned>(::getpid()) * 37u;
+#endif
+  std::string err;
+  for (int i = 0; i < 200; ++i) {
+    const auto port = static_cast<std::uint16_t>(20000u + next++ % 20000u);
+    if (c.start(port, err)) return port;
+  }
+  CHECK_MSG(false, err);
+  return 0;
+}
+
 bool connect_client(Client& c, std::uint16_t port) {
   std::string err;
   const bool ok = connect_tcp("127.0.0.1", port, c.sock, err);
@@ -134,9 +150,10 @@ LedgerEntry entry(std::uint64_t id, EventKind kind, const RequestId& req,
 TEST(regression_request_start_never_moves_authority_back) {
   Coordinator c(kLedger);
   std::string err;
-  if (!c.start(38931, err)) { CHECK_MSG(false, err); return; }
+  const std::uint16_t port = start_on_free_port(c);
+  if (port == 0) return;
   Client w;
-  if (!connect_client(w, 38931)) return;
+  if (!connect_client(w, port)) return;
   CHECK(register_as(w, kWorker, kBoot1).ok);
 
   const RequestId R{0x1234, 0x10};
@@ -179,12 +196,13 @@ TEST(regression_request_start_never_moves_authority_back) {
 TEST(regression_replaced_worker_boot_cannot_register_again) {
   Coordinator c(kLedger);
   std::string err;
-  if (!c.start(38932, err)) { CHECK_MSG(false, err); return; }
+  const std::uint16_t port = start_on_free_port(c);
+  if (port == 0) return;
   Client old_boot;
   Client new_boot;
   Client replay;
-  if (!connect_client(old_boot, 38932) || !connect_client(new_boot, 38932) ||
-      !connect_client(replay, 38932)) {
+  if (!connect_client(old_boot, port) || !connect_client(new_boot, port) ||
+      !connect_client(replay, port)) {
     return;
   }
   CHECK(register_as(old_boot, kWorker, kBoot1).ok);
@@ -211,10 +229,11 @@ TEST(regression_replaced_worker_boot_cannot_register_again) {
 TEST(regression_new_boot_rolls_old_boot_and_survives_its_close) {
   Coordinator c(kLedger);
   std::string err;
-  if (!c.start(38933, err)) { CHECK_MSG(false, err); return; }
+  const std::uint16_t port = start_on_free_port(c);
+  if (port == 0) return;
   Client old_boot;
   Client new_boot;
-  if (!connect_client(old_boot, 38933) || !connect_client(new_boot, 38933)) return;
+  if (!connect_client(old_boot, port) || !connect_client(new_boot, port)) return;
 
   const RequestId R{0x1234, 0x30};
   const AttemptId A1{0x3001, 0x30};
@@ -267,9 +286,10 @@ TEST(regression_new_boot_rolls_old_boot_and_survives_its_close) {
 TEST(regression_loss_right_after_registering_rolls_authority) {
   Coordinator c(kLedger);
   std::string err;
-  if (!c.start(38934, err)) { CHECK_MSG(false, err); return; }
+  const std::uint16_t port = start_on_free_port(c);
+  if (port == 0) return;
   Client w;
-  if (!connect_client(w, 38934)) return;
+  if (!connect_client(w, port)) return;
   const AuthorityState initial = c.authority();
   const RequestId R{0x1234, 0x40};
   const AttemptId A{0x3001, 0x40};
@@ -292,9 +312,10 @@ TEST(regression_loss_right_after_registering_rolls_authority) {
 TEST(regression_enqueued_event_without_connection) {
   Coordinator c(kLedger);
   std::string err;
-  if (!c.start(38935, err)) { CHECK_MSG(false, err); return; }
+  const std::uint16_t port = start_on_free_port(c);
+  if (port == 0) return;
   Client w;
-  if (!connect_client(w, 38935)) return;
+  if (!connect_client(w, port)) return;
   CHECK(register_as(w, kWorker, kBoot1).ok);
   const RequestId R{0x1234, 0x50};
   const AttemptId A{0x3001, 0x50};
@@ -316,12 +337,158 @@ TEST(regression_stop_and_destroy_with_connected_workers) {
   for (int round = 0; round < 10; ++round) {
     auto c = std::make_unique<Coordinator>(kLedger);
     std::string err;
-    if (!c->start(38936, err)) { CHECK_MSG(false, err); return; }
+    const std::uint16_t port = start_on_free_port(*c);
+    if (port == 0) return;
     Client w[8];
     for (std::uint64_t k = 0; k < 8; ++k) {
-      if (!connect_client(w[k], 38936)) return;
+      if (!connect_client(w[k], port)) return;
       CHECK(register_as(w[k], WorkerId{0xC0, k + 1}, WorkerBootId{0xC1, k + 1}).ok);
     }
     c.reset();  // stop and destroy while the workers are still connected
   }
+}
+
+// Events were accepted from any connection: one that never registered, or one
+// registered as another worker, could submit in a worker's name.
+TEST(regression_connection_submits_only_for_its_worker) {
+  Coordinator c(kLedger);
+  std::string err;
+  const std::uint16_t port = start_on_free_port(c);
+  if (port == 0) return;
+  Client worker, stranger, other;
+  if (!connect_client(worker, port) || !connect_client(stranger, port) || !connect_client(other, port)) return;
+  CHECK(register_as(worker, kWorker, kBoot1).ok);
+  CHECK(register_as(other, WorkerId{0xBB, 1}, WorkerBootId{0x2001, 1}).ok);
+  const RequestId R{0x1234, 0x60};
+  const AttemptId A{0x3001, 0x60};
+  auto ev = [&](std::uint64_t id, EventKind k) {
+    return entry(id, k, R, A, RequestGeneration(1), AttemptGeneration(1), kWorker, kBoot1, worker.epoch, worker.ag);
+  };
+  CHECK(submit(worker, ev(60, EventKind::RequestStart)) == AppendStatus::Accepted);
+  CHECK(submit(stranger, ev(61, EventKind::GpuExecution)) == AppendStatus::Stale);
+  CHECK(submit(other, ev(62, EventKind::GpuExecution)) == AppendStatus::Stale);
+  CHECK(submit(worker, ev(63, EventKind::GpuExecution)) == AppendStatus::Accepted);
+  c.stop();
+}
+
+// A connection could register a second worker; the loss of the first one was
+// then never noticed.
+TEST(regression_connection_registers_one_worker) {
+  Coordinator c(kLedger);
+  std::string err;
+  const std::uint16_t port = start_on_free_port(c);
+  if (port == 0) return;
+  Client w;
+  if (!connect_client(w, port)) return;
+  CHECK(register_as(w, kWorker, kBoot1).ok);
+  CHECK(!register_as(w, WorkerId{0xBB, 1}, WorkerBootId{0x2001, 1}).ok);
+  CHECK(register_as(w, kWorker, kBoot1).ok);
+  CHECK(c.authority().worker_boot.count(WorkerId{0xBB, 1}) == 0);
+  c.stop();
+}
+
+// After its worker was lost, a request could be restarted under the very
+// attempt that was lost, so that attempt's authority came back.
+TEST(regression_lost_attempt_cannot_start_again) {
+  Coordinator c(kLedger);
+  std::string err;
+  const std::uint16_t port = start_on_free_port(c);
+  if (port == 0) return;
+  Client first, second;
+  if (!connect_client(first, port) || !connect_client(second, port)) return;
+  CHECK(register_as(first, kWorker, kBoot1).ok);
+  const RequestId R{0x1234, 0x70};
+  const AttemptId A1{0x3001, 0x70}, A2{0x3002, 0x70};
+  CHECK(submit(first, entry(70, EventKind::RequestStart, R, A1, RequestGeneration(1), AttemptGeneration(1), kWorker,
+                            kBoot1, first.epoch, first.ag)) == AppendStatus::Accepted);
+  CHECK(register_as(second, kWorker, kBoot2).ok);
+  CHECK(submit(second, entry(71, EventKind::RequestStart, R, A1, RequestGeneration(1), AttemptGeneration(1), kWorker,
+                             kBoot2, second.epoch, second.ag)) == AppendStatus::Stale);
+  CHECK(submit(second, entry(72, EventKind::RequestStart, R, A2, RequestGeneration(1), AttemptGeneration(2), kWorker,
+                             kBoot2, second.epoch, second.ag)) == AppendStatus::Accepted);
+  c.stop();
+}
+
+// advance_epoch() told nobody: every worker went on under the old epoch and
+// all of its events were rejected, and requests in flight were not rolled.
+TEST(regression_advance_epoch_reaches_the_workers) {
+  Coordinator c(kLedger);
+  std::string err;
+  const std::uint16_t port = start_on_free_port(c);
+  if (port == 0) return;
+  Client w;
+  if (!connect_client(w, port)) return;
+  CHECK(register_as(w, kWorker, kBoot1).ok);
+  const RequestId R{0x1234, 0x80};
+  const AttemptId A{0x3001, 0x80};
+  auto ev = [&](std::uint64_t id, EventKind k, std::uint64_t atg) {
+    return entry(id, k, R, AttemptId{A.hi(), A.lo() + atg}, RequestGeneration(1), AttemptGeneration(atg), kWorker,
+                 kBoot1, w.epoch, w.ag);
+  };
+  CHECK(submit(w, ev(80, EventKind::RequestStart, 1)) == AppendStatus::Accepted);
+  c.advance_epoch();
+  submit(w, ev(81, EventKind::GpuExecution, 1));  // its reply follows the roll
+  CHECK_EQ(w.rolls, 1);
+  CHECK(w.epoch == c.authority().epoch);
+  CHECK(submit(w, ev(82, EventKind::GpuExecution, 1)) == AppendStatus::Stale);
+  CHECK(submit(w, ev(83, EventKind::RequestStart, 2)) == AppendStatus::Accepted);
+  c.stop();
+}
+
+// A second coordinator could listen on the same port and take part of the
+// workers; and port 0 was reported instead of the port the system chose.
+TEST(regression_coordinator_owns_its_port) {
+  Coordinator a(kLedger), b(kLedger), any(kLedger);
+  std::string err;
+  const std::uint16_t port = start_on_free_port(a);
+  if (port == 0) return;
+  CHECK(!b.start(port, err));
+  CHECK(any.start(0, err));
+  CHECK(any.port() != 0);
+  Client w;
+  if (any.port() != 0 && connect_client(w, any.port())) CHECK(register_as(w, kWorker, kBoot1).ok);
+}
+
+// One worker that did not read its acknowledgements blocked the accounting
+// thread for good, and with it every other worker and stop().
+TEST(regression_worker_that_does_not_read_blocks_nobody) {
+  Coordinator c(kLedger);
+  std::string err;
+  const std::uint16_t port = start_on_free_port(c);
+  if (port == 0) return;
+  Client stuck, other;
+  if (!connect_client(stuck, port) || !connect_client(other, port)) return;
+  int small = 1024;
+  (void)::setsockopt(stuck.sock.native(), SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&small), sizeof(small));
+  std::thread flood([&] {
+    Message m;
+    m.type = MessageType::EventSubmit;
+    m.event.entry = entry(90, EventKind::GpuExecution, RequestId{1, 1}, AttemptId{1, 1}, RequestGeneration(1),
+                          AttemptGeneration(1), kWorker, kBoot1, CoordinatorEpoch(1), AccountingGeneration(1));
+    std::string e;
+    for (int i = 0; i < 40000; ++i) {
+      if (!stuck.sock.send_message(m, e)) break;
+    }
+  });
+  flood.join();
+  CHECK(register_as(other, WorkerId{0xBB, 1}, WorkerBootId{0x2001, 1}).ok);
+  c.stop();
+}
+
+// A message of an unknown type was taken for a Ping and answered.
+TEST(regression_unknown_message_ends_the_connection) {
+  Coordinator c(kLedger);
+  std::string err;
+  const std::uint16_t port = start_on_free_port(c);
+  if (port == 0) return;
+  Client w;
+  if (!connect_client(w, port)) return;
+  const std::uint8_t type = 99;
+  const std::uint32_t crc = crc32(&type, 1);
+  const std::uint8_t frame[9] = {0, 0, 0, 1, static_cast<std::uint8_t>(crc >> 24), static_cast<std::uint8_t>(crc >> 16),
+                                 static_cast<std::uint8_t>(crc >> 8), static_cast<std::uint8_t>(crc), type};
+  CHECK(::send(w.sock.native(), reinterpret_cast<const char*>(frame), 9, 0) == 9);
+  Message reply;
+  CHECK(!w.sock.recv_message(reply, err));
+  c.stop();
 }

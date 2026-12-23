@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <vector>
 
 #include "inference-ledger/identity.hpp"
 #include "inference-ledger/request_account.hpp"
@@ -83,6 +84,9 @@ struct CostResult {
 
   double energy_kwh = 0.0;
 
+  // Rates of the policy that nothing in the account could be billed with.
+  std::vector<std::string> unbilled_rates;
+
   // Exact total of the billed parts (useful + wasted + cancelled plus the
   // non-compute buckets). reuse_credit is reported but not subtracted.
   double total() const {
@@ -106,12 +110,16 @@ CostResult apply_pricing(const RequestAccount& acc,
 // one.
 class PricingPolicyStore {
  public:
+  // Throws std::invalid_argument for rates that are not finite and for a
+  // generation that is already stored with other contents.
   PricingPolicy& add(PricingPolicy p);
+  // The latest stored generation, or a given one.
   const PricingPolicy* find(const PricingPolicyId& id) const;
+  const PricingPolicy* find(const PricingPolicyId& id, std::uint64_t generation) const;
   std::vector<PricingPolicy> all() const;
 
  private:
-  std::map<PricingPolicyId, PricingPolicy> store_;
+  std::map<PricingPolicyId, std::map<std::uint64_t, PricingPolicy>> store_;
 };
 
 }  // namespace iledger

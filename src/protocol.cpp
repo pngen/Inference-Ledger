@@ -9,17 +9,10 @@ namespace iledger {
 namespace {
 
 std::uint8_t msg_type_val(MessageType t) { return static_cast<std::uint8_t>(t); }
-MessageType msg_type_from(std::uint8_t v) {
-  switch (v) {
-    case 1: return MessageType::Register;
-    case 2: return MessageType::RegisterAck;
-    case 3: return MessageType::EventSubmit;
-    case 4: return MessageType::EventAck;
-    case 5: return MessageType::Roll;
-    case 6: return MessageType::Shutdown;
-    case 7: return MessageType::Ping;
-  }
-  return MessageType::Ping;
+bool msg_type_from(std::uint8_t v, MessageType& out) {
+  if (v < msg_type_val(MessageType::Register) || v > msg_type_val(MessageType::Ping)) return false;
+  out = static_cast<MessageType>(v);
+  return true;
 }
 
 bool encode_message(const Message& msg, std::vector<std::uint8_t>& out) {
@@ -79,7 +72,7 @@ bool encode_message(const Message& msg, std::vector<std::uint8_t>& out) {
 
 bool decode_message(const std::uint8_t* data, std::size_t n, Message& msg) {
   if (n < 1u) return false;
-  msg.type = msg_type_from(data[0]);
+  if (!msg_type_from(data[0], msg.type)) return false;
   ByteReader r(data + 1, n - 1);
   switch (msg.type) {
     case MessageType::Register:
@@ -105,7 +98,7 @@ bool decode_message(const std::uint8_t* data, std::size_t n, Message& msg) {
     }
     case MessageType::EventAck: {
       std::uint8_t st = 0;
-      if (!r.u8(st)) return false;
+      if (!r.u8(st) || st > static_cast<std::uint8_t>(AppendStatus::Invalid)) return false;
       msg.event_ack.status = static_cast<AppendStatus>(st);
       return r.string(msg.event_ack.reason) && r.remaining() == 0;
     }
@@ -136,6 +129,26 @@ void FramedSocket::close() {
 #endif
     sock_ = static_cast<SOCKET>(~0);
   }
+}
+
+void FramedSocket::interrupt() noexcept {
+  if (!ok()) return;
+#ifdef _WIN32
+  ::shutdown(sock_, SD_BOTH);
+  // shutdown() alone does not wake a recv already blocked on the socket.
+  ::CancelIoEx(reinterpret_cast<HANDLE>(sock_), nullptr);
+#else
+  ::shutdown(sock_, SHUT_RDWR);
+#endif
+}
+
+void FramedSocket::set_send_timeout(int ms) noexcept {
+#ifdef _WIN32
+  const DWORD t = static_cast<DWORD>(ms);
+#else
+  const timeval t{ms / 1000, (ms % 1000) * 1000};
+#endif
+  (void)::setsockopt(sock_, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&t), sizeof(t));
 }
 
 bool FramedSocket::write_all(const std::uint8_t* p, std::size_t n,
@@ -205,7 +218,8 @@ bool FramedSocket::recv_message(Message& msg, std::string& err) {
   if (!read_all(content.data(), content.size(), err)) return false;
   const std::uint32_t crc_got = crc32(content.data(), content.size());
   if (crc_got != crc_want) { err = "frame checksum mismatch"; return false; }
-  return decode_message(content.data(), content.size(), msg);
+  if (!decode_message(content.data(), content.size(), msg)) { err = "malformed message"; return false; }
+  return true;
 }
 
 bool network_init(std::string& err) {
@@ -236,8 +250,15 @@ bool TcpServer::bind_and_listen(const std::string& host, std::uint16_t port,
 #endif
   if (s == static_cast<SOCKET>(~0)) { err = "socket failed"; return false; }
   int one = 1;
+#ifdef _WIN32
+  // With SO_REUSEADDR a second coordinator could listen on the same port and
+  // take part of the workers.
+  (void)::setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                     reinterpret_cast<const char*>(&one), sizeof(one));
+#else
   (void)::setsockopt(s, SOL_SOCKET, SO_REUSEADDR,
                      reinterpret_cast<const char*>(&one), sizeof(one));
+#endif
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_port = htons(port);
@@ -276,6 +297,17 @@ bool TcpServer::bind_and_listen(const std::string& host, std::uint16_t port,
   return true;
 }
 
+std::uint16_t TcpServer::port() const {
+  sockaddr_in addr{};
+#ifdef _WIN32
+  int len = static_cast<int>(sizeof(addr));
+#else
+  socklen_t len = sizeof(addr);
+#endif
+  if (::getsockname(listen_sock, reinterpret_cast<sockaddr*>(&addr), &len) != 0) return 0;
+  return ntohs(addr.sin_port);
+}
+
 bool TcpServer::accept(SOCKET& out, std::string& err) {
 #ifdef _WIN32
   sockaddr_in addr{};
@@ -296,6 +328,7 @@ void TcpServer::close() {
 #ifdef _WIN32
     closesocket(listen_sock);
 #else
+    ::shutdown(listen_sock, SHUT_RDWR);  // wakes a blocked accept
     ::close(listen_sock);
 #endif
     listen_sock = static_cast<SOCKET>(~0);
@@ -309,14 +342,14 @@ bool connect_tcp(const std::string& host, std::uint16_t port, FramedSocket& out,
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_port = htons(port);
-  inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
-  if (::connect(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+  const bool host_ok = inet_pton(AF_INET, host.c_str(), &addr.sin_addr) == 1;
+  if (!host_ok || ::connect(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
 #ifdef _WIN32
     closesocket(s);
 #else
     ::close(s);
 #endif
-    err = "connect failed";
+    err = host_ok ? "connect failed" : "bad host";
     return false;
   }
   out.adopt(s);

@@ -58,6 +58,14 @@ inline const char* authority_verdict_name(AuthorityVerdict v) noexcept {
   return "unknown";
 }
 
+// The envelope fences the record it travels with: the attempt, dispatch and
+// source the record is accounted under have to be the ones that were validated.
+inline bool entry_matches_envelope(const LedgerEntry& e) noexcept {
+  return e.attempt == e.authority.attempt && e.dispatch == e.authority.dispatch &&
+         e.source.worker == e.worker && e.source.boot == e.authority.worker_boot &&
+         e.source.accounting_generation == e.authority.accounting_generation;
+}
+
 // Validate a single event against the coordinator authority snapshot.
 // The event's own authority envelope is compared field-by-field.
 inline AuthorityVerdict validate_authority(const LedgerEntry& e,
@@ -72,7 +80,10 @@ inline AuthorityVerdict validate_authority(const LedgerEntry& e,
   if (boot_it->second != e.authority.worker_boot)
     return AuthorityVerdict::StaleWorker;
 
-  if (!s.enforce_request_scope) return AuthorityVerdict::Accept;
+  if (!s.enforce_request_scope) {
+    return entry_matches_envelope(e) ? AuthorityVerdict::Accept
+                                     : AuthorityVerdict::Invalid;
+  }
 
   // A rolled request rejects everything except a fresh RequestStart.
   const auto rolled = s.request_rolled.find(e.request);
@@ -97,7 +108,8 @@ inline AuthorityVerdict validate_authority(const LedgerEntry& e,
       atg->second != e.authority.attempt_generation)
     return AuthorityVerdict::StaleGeneration;
 
-  return AuthorityVerdict::Accept;
+  return entry_matches_envelope(e) ? AuthorityVerdict::Accept
+                                   : AuthorityVerdict::Invalid;
 }
 
 }  // namespace iledger

@@ -1,8 +1,10 @@
 #include "inference-ledger/batch.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <map>
+#include <set>
 
 namespace iledger {
 
@@ -24,33 +26,41 @@ SharedAllocation allocate_shared(double total,
   out.total = total;
   const std::size_t n = members.size();
 
+  // Whatever no member gets is reported as unallocated overhead, so shares and
+  // overhead always add up to the total.
+  out.unallocated_overhead = total;
   if (n == 0) return out;
 
   if (policy == AttributionPolicy::DirectOwnership) {
     RequestId owner = direct_owner;
     if (owner.is_zero()) owner = members.front();
+    bool given = false;
     for (const auto& m : members) {
+      const bool mine = !given && m == owner;
+      given = given || mine;
       MemberShare ms;
       ms.request = m;
-      ms.share = (m == owner) ? total : 0.0;
-      ms.weight = (m == owner) ? 1.0 : 0.0;
+      ms.share = mine ? total : 0.0;
+      ms.weight = mine ? 1.0 : 0.0;
       out.members.push_back(std::move(ms));
     }
-    out.unallocated_overhead = 0.0;
+    if (given) out.unallocated_overhead = 0.0;
     return out;
   }
 
-  // Build effective weights.
-  std::vector<double> w = weights;
-  if (w.size() != n) w = uniform_weights(n);
-  // For equal-share we force uniform.
-  if (policy == AttributionPolicy::EqualShare) w = uniform_weights(n);
-
+  // Build effective weights. A policy without usable weights allocates nothing:
+  // falling back to equal shares would apply a policy nobody chose.
+  std::vector<double> w = policy == AttributionPolicy::EqualShare
+                              ? uniform_weights(n) : weights;
   double wsum = 0.0;
-  for (double wi : w) wsum += wi;
-  if (wsum <= 0.0) {
-    w = uniform_weights(n);
-    wsum = static_cast<double>(n);
+  bool usable = w.size() == n;
+  for (double wi : w) {
+    if (!std::isfinite(wi) || wi < 0.0) usable = false;
+    wsum += wi;
+  }
+  if (!usable || !(wsum > 0.0) || !std::isfinite(wsum)) {
+    for (const auto& m : members) out.members.push_back({m, 0.0, 0.0});
+    return out;
   }
 
   double assigned = 0.0;
@@ -107,14 +117,22 @@ BatchAccount reconcile_batch(const std::vector<LedgerEntry>& entries,
   BatchAccount ba;
   ba.batch = batch;
 
+  // The members are the requests with an entry of this batch. Their entries
+  // without a batch id belong to them too; other requests do not.
+  const std::string id = batch.to_string();
+  auto batch_of = [](const LedgerEntry& e) -> const std::string* {
+    const auto it = e.metadata.find("batch");
+    return it == e.metadata.end() ? nullptr : &it->second;
+  };
+  std::set<RequestId> members;
+  for (const auto& e : entries) {
+    const std::string* b = batch_of(e);
+    if (b && *b == id) members.insert(e.request);
+  }
   std::map<RequestId, std::vector<LedgerEntry>> by_request;
   for (const auto& e : entries) {
-    if (e.metadata.count("batch")) {
-      // The batch id is recorded in the entry metadata; if it does not match
-      // the requested batch, skip.
-      if (e.metadata.at("batch") != batch.to_string()) continue;
-    }
-    by_request[e.request].push_back(e);
+    const std::string* b = batch_of(e);
+    if (members.count(e.request) != 0 && (!b || *b == id)) by_request[e.request].push_back(e);
   }
 
   for (const auto& kvp : by_request) {

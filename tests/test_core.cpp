@@ -260,3 +260,72 @@ TEST(core_authority_ledger_rejects_stale) {
   CHECK(stale.status == AppendStatus::Stale);
   CHECK_EQ(ledger.size(), 1u);
 }
+
+namespace {
+LedgerEntry sample() {
+  return make(LedgerEntryId{1, 1}, RequestId{0x1234, 1}, AttemptId{0x2001, 1}, EventKind::Decode,
+              ResourceKind::Compute, 8, Unit::Count, Provenance::Measured, true, 100, 200, LedgerId{0x1, 1},
+              TenantId{0x99, 1}, WorkerId{0xAA, 1}, WorkerBootId{0xB007, 1}, CoordinatorEpoch(1),
+              RequestGeneration(1), AttemptGeneration(1), AccountingGeneration(1), DispatchId{0x3001, 1});
+}
+}  // namespace
+
+// The ledger stored records that could not be loaded again once saved, and
+// records that contradict themselves.
+TEST(regression_ledger_refuses_impossible_records) {
+  Ledger ledger(LedgerId{0x1, 1});
+  LedgerEntry e = sample();
+  e.quantity.unit = static_cast<Unit>(200);
+  CHECK(ledger.append(e).status == AppendStatus::Invalid);
+  std::vector<std::uint8_t> bytes;
+  CHECK(!encode_entry(e, bytes));
+  e = sample();
+  e.event_kind = static_cast<EventKind>(0);
+  CHECK(ledger.append(e).status == AppendStatus::Invalid);
+  e = sample();
+  e.end_ts_ns = e.start_ts_ns - 1;
+  CHECK(ledger.append(e).status == AppendStatus::Invalid);
+  e = sample();
+  e.resource_kind = ResourceKind::Generic;
+  e.quantity.value = -8;
+  CHECK(ledger.append(e).status == AppendStatus::Invalid);
+  e.event_kind = EventKind::CostAdjustment;
+  CHECK(ledger.append(e).status == AppendStatus::Accepted);
+}
+
+// The decoder accepted what the encoder never writes: a flag byte other than
+// 0 or 1, and a fractional count.
+TEST(regression_decoder_refuses_what_is_never_encoded) {
+  std::vector<std::uint8_t> bytes;
+  CHECK(encode_entry(sample(), bytes));
+  auto patched = [&](std::size_t at, std::uint8_t v) {
+    std::vector<std::uint8_t> b = bytes;
+    b[at] = v;
+    const std::uint32_t crc = crc32(b.data() + 8, b.size() - 8);
+    for (std::size_t i = 0; i < 4; ++i) b[4 + i] = static_cast<std::uint8_t>(crc >> (24 - 8 * i));
+    LedgerEntry out;
+    std::size_t consumed = 0;
+    return decode_entry(b.data(), b.size(), out, consumed);
+  };
+  const std::size_t adapter_flag = 8 + 1 + 4 + 7 * kIdentityBytes;
+  const std::size_t quantity = adapter_flag + 1 + 5 * kIdentityBytes + 2;
+  const std::size_t has_end = quantity + 8 + 2 + 16;
+  CHECK(patched(has_end, 1));
+  CHECK(!patched(has_end, 7));
+  CHECK(!patched(quantity + 7, 1));  // 8.000000000000002 tokens
+}
+
+// Only the envelope was validated: an entry whose own attempt, worker or
+// source differs from it was stored under an attempt nobody had checked.
+TEST(regression_entry_must_match_its_envelope) {
+  AuthorityState s;
+  s.epoch = CoordinatorEpoch(1);
+  s.accounting_generation = AccountingGeneration(1);
+  s.worker_boot[WorkerId{0xAA, 1}] = WorkerBootId{0xB007, 1};
+  CHECK(validate_authority(sample(), s) == AuthorityVerdict::Accept);
+  LedgerEntry attempt = sample(), source = sample();
+  attempt.attempt = AttemptId{0x9999, 1};
+  source.source.boot = WorkerBootId{0xDEAD, 1};
+  CHECK(validate_authority(attempt, s) != AuthorityVerdict::Accept);
+  CHECK(validate_authority(source, s) != AuthorityVerdict::Accept);
+}

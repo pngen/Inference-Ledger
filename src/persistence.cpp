@@ -1,8 +1,19 @@
 #include "inference-ledger/persistence.hpp"
 
+#include <atomic>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
-#include <sstream>
+#include <map>
+#include <mutex>
+#include <unordered_set>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "inference-ledger/codec.hpp"
 #include "inference-ledger/config.hpp"
@@ -55,24 +66,85 @@ LedgerFingerprint ledger_fingerprint(const std::vector<LedgerEntry>& entries) {
 
 namespace {
 
-void write_u64(std::ofstream& f, std::uint64_t v) {
-  std::uint8_t b[8];
-  for (int i = 0; i < 8; ++i) b[i] = static_cast<std::uint8_t>(v >> (56 - i * 8));
-  f.write(reinterpret_cast<const char*>(b), 8);
-}
-void write_u32(std::ofstream& f, std::uint32_t v) {
-  std::uint8_t b[4];
-  for (int i = 0; i < 4; ++i) b[i] = static_cast<std::uint8_t>(v >> (24 - i * 8));
-  f.write(reinterpret_cast<const char*>(b), 4);
+std::vector<std::uint8_t> header(const LedgerId& id) {
+  ByteWriter w;
+  w.u64(kLedgerMagic);
+  w.u32(kSchemaVersion);
+  w.id(id);
+  return w.data();
 }
 
-bool write_header(std::ofstream& f, const LedgerId& id) {
-  write_u64(f, kLedgerMagic);
-  write_u32(f, kSchemaVersion);
-  std::uint8_t idb[kIdentityBytes];
-  id.to_bytes(idb);
-  f.write(reinterpret_cast<const char*>(idb), kIdentityBytes);
-  return static_cast<bool>(f);
+bool encode_all(const std::vector<LedgerEntry>& entries, std::vector<std::uint8_t>& out) {
+  std::vector<std::uint8_t> frame;
+  for (const auto& e : entries) {
+    if (!encode_entry(e, frame)) return false;
+    out.insert(out.end(), frame.begin(), frame.end());
+  }
+  return true;
+}
+
+// Writes the bytes and has them on disk before it returns true.
+bool write_through(const std::string& path, const char* mode, const std::vector<std::uint8_t>& bytes) {
+  std::FILE* f = std::fopen(path.c_str(), mode);
+  if (!f) return false;
+  bool ok = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size() && std::fflush(f) == 0;
+#ifdef _WIN32
+  ok = ok && _commit(_fileno(f)) == 0;
+#else
+  ok = ok && ::fsync(::fileno(f)) == 0;
+#endif
+  return std::fclose(f) == 0 && ok;
+}
+
+// Replaces the file only by a complete one.
+bool replace_file(const std::string& path, const std::vector<std::uint8_t>& bytes) {
+  static std::atomic<unsigned> serial{0};
+#ifdef _WIN32
+  const unsigned long pid = GetCurrentProcessId();
+#else
+  const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+  const std::string temp = path + "." + std::to_string(pid) + "." + std::to_string(++serial) + ".tmp";
+  bool ok = write_through(temp, "wb", bytes);
+#ifdef _WIN32
+  // Somebody who is reading the previous file delays its replacement.
+  for (int attempt = 0; ok && MoveFileExA(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) == 0; ++attempt) {
+    const DWORD error = GetLastError();
+    ok = attempt < 200 && (error == ERROR_SHARING_VIOLATION || error == ERROR_ACCESS_DENIED);
+    if (ok) Sleep(10);
+  }
+#else
+  ok = ok && std::rename(temp.c_str(), path.c_str()) == 0;
+#endif
+  if (!ok) std::remove(temp.c_str());
+  return ok;
+}
+
+// Whether the file is a header followed by whole frames, so that a record
+// appended to it can be read back.
+bool ends_with_a_whole_frame(const std::string& path, std::string& err) {
+  std::ifstream in(path, std::ios::binary);
+  std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  const auto at = [&](std::size_t p) {
+    return (static_cast<std::uint32_t>(data[p]) << 24) | (static_cast<std::uint32_t>(data[p + 1]) << 16) |
+           (static_cast<std::uint32_t>(data[p + 2]) << 8) | static_cast<std::uint32_t>(data[p + 3]);
+  };
+  const std::size_t head = 8u + 4u + kIdentityBytes;
+  if (data.size() < head || at(0) != static_cast<std::uint32_t>(kLedgerMagic >> 32) ||
+      at(4) != static_cast<std::uint32_t>(kLedgerMagic)) {
+    err = path + " is not a ledger file";
+    return false;
+  }
+  if (at(8) != kSchemaVersion) { err = "unsupported version"; return false; }
+  std::size_t pos = head;
+  while (pos < data.size()) {
+    if (data.size() - pos < 8u || data.size() - pos - 8u < at(pos)) {
+      err = "the last record of " + path + " is cut off";
+      return false;
+    }
+    pos += 8u + at(pos);
+  }
+  return true;
 }
 
 }  // namespace
@@ -80,55 +152,40 @@ bool write_header(std::ofstream& f, const LedgerId& id) {
 bool LedgerStore::save_snapshot(const std::vector<LedgerEntry>& entries,
                                 const LedgerId& ledger_id,
                                 const std::string& path, std::string& err) {
-  std::ofstream f(path, std::ios::binary | std::ios::trunc);
-  if (!f) { err = "cannot open " + path; return false; }
-  if (!write_header(f, ledger_id)) { err = "cannot write header"; return false; }
-  for (const auto& e : entries) {
-    std::vector<std::uint8_t> frame;
-    if (!encode_entry(e, frame)) { err = "entry failed to encode"; return false; }
-    f.write(reinterpret_cast<const char*>(frame.data()),
-            static_cast<std::streamsize>(frame.size()));
-    if (!f) { err = "write failed"; return false; }
-  }
-  f.flush();
-  if (!f) { err = "flush failed"; return false; }
+  std::vector<std::uint8_t> bytes = header(ledger_id);
+  if (!encode_all(entries, bytes)) { err = "entry failed to encode"; return false; }
+  if (!replace_file(path, bytes)) { err = "cannot write " + path; return false; }
   return true;
 }
 
 bool LedgerStore::append_entries(const std::vector<LedgerEntry>& entries,
                                  const std::string& path, std::string& err) {
-  // Determine whether the file already has a valid header.
-  bool has_header = false;
-  {
-    std::ifstream in(path, std::ios::binary);
-    if (in) {
-      std::uint8_t magic[8];
-      in.read(reinterpret_cast<char*>(magic), 8);
-      if (in.gcount() == 8) {
-        std::uint64_t m = 0;
-        for (int i = 0; i < 8; ++i) m = (m << 8) | magic[i];
-        has_header = (m == kLedgerMagic);
-      }
-    }
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const bool exists = fs::exists(path, ec) && !ec;
+  const std::uint64_t size = exists ? fs::file_size(path, ec) : 0;
+  if (ec) { err = "cannot open " + path; return false; }
+  if (size == 0) {
+    // Fresh file: the header carries the first entry's ledger id (or zero).
+    return save_snapshot(entries, entries.empty() ? LedgerId{} : entries.front().ledger, path, err);
   }
-  if (!has_header) {
-    // Fresh file: write header using the first entry's ledger id (or zero).
-    LedgerId id{};
-    if (!entries.empty()) id = entries.front().ledger;
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    if (!f || !write_header(f, id)) { err = "cannot create file"; return false; }
+  std::vector<std::uint8_t> bytes;
+  if (!encode_all(entries, bytes)) { err = "entry failed to encode"; return false; }
+
+  // A file of the size this process left behind has been checked already.
+  static std::mutex mu;
+  static std::map<std::string, std::uint64_t> checked;
+  std::lock_guard<std::mutex> lk(mu);
+  const auto known = checked.find(path);
+  if ((known == checked.end() || known->second != size) && !ends_with_a_whole_frame(path, err)) return false;
+  if (!write_through(path, "ab", bytes)) {
+    err = "append write failed";
+    // Whatever was written of the new records must not cut off later ones.
+    fs::resize_file(path, size, ec);
+    checked.erase(path);
+    return false;
   }
-  std::ofstream f(path, std::ios::binary | std::ios::app);
-  if (!f) { err = "cannot open for append"; return false; }
-  for (const auto& e : entries) {
-    std::vector<std::uint8_t> frame;
-    if (!encode_entry(e, frame)) { err = "entry failed to encode"; return false; }
-    f.write(reinterpret_cast<const char*>(frame.data()),
-            static_cast<std::streamsize>(frame.size()));
-    if (!f) { err = "append write failed"; return false; }
-  }
-  f.flush();
-  if (!f) { err = "append flush failed"; return false; }
+  checked[path] = size + bytes.size();
   return true;
 }
 
@@ -155,7 +212,7 @@ LoadResult LedgerStore::load(const std::string& path) {
 
   std::size_t pos = 8u + 4u + kIdentityBytes;
   std::vector<LedgerEntry> seen;
-  std::vector<LedgerEntryId> ids;
+  std::unordered_set<LedgerEntryId, Id128Hash<LedgerEntryIdTag>> ids;
 
   while (pos < data.size()) {
     if (data.size() - pos < 8u) {
@@ -180,13 +237,10 @@ LoadResult LedgerStore::load(const std::string& path) {
       res.reason = "frame length mismatch";
       return res;
     }
-    for (const auto& existing : ids) {
-      if (existing == e.id) {
-        res.reason = "duplicate entry id";
-        return res;
-      }
+    if (!ids.insert(e.id).second) {
+      res.reason = "duplicate entry id";
+      return res;
     }
-    ids.push_back(e.id);
     seen.push_back(e);
     pos += consumed;
     ++res.frame_count;
@@ -204,7 +258,6 @@ bool LedgerStore::replay_into(Ledger& out, const std::string& path,
                               std::string& err) {
   LoadResult res = load(path);
   if (!res.ok) { err = res.reason; return false; }
-  std::size_t accepted = 0;
   for (const auto& e : res.entries) {
     const AppendResult ar = out.append(e);
     if (ar.status != AppendStatus::Accepted &&
@@ -212,7 +265,6 @@ bool LedgerStore::replay_into(Ledger& out, const std::string& path,
       err = std::string("replay rejected entry: ") + ar.reason;
       return false;
     }
-    if (ar.status == AppendStatus::Accepted) ++accepted;
   }
   return true;
 }

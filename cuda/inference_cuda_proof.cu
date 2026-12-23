@@ -13,6 +13,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <iterator>
@@ -59,7 +60,7 @@ __global__ void prefill_kernel(const float* w, const float* x, float* out,
   out[r] = acc;
 }
 
-// A decode-like kernel: out[0] = sum_j w[0][j] * kv[j] (single token step).
+// A decode-like kernel: out[0] += sum_j w[0][j] * kv[j] (single token step).
 __global__ void decode_kernel(const float* w, const float* kv, float* out,
                               int cols) {
   const int r = blockIdx.x * blockDim.x + threadIdx.x;
@@ -67,7 +68,7 @@ __global__ void decode_kernel(const float* w, const float* kv, float* out,
   for (int j = r; j < cols; j += (blockDim.x * gridDim.x)) {
     acc += w[j] * kv[j];
   }
-  if (r == 0) out[0] = acc;
+  atomicAdd(out, acc);
 }
 
 float host_reference(const std::vector<float>& w, const std::vector<float>& x,
@@ -110,7 +111,9 @@ int main() {
   std::vector<float> hw(kMat * kVec, 0.0f);
   for (int i = 0; i < kMat * kVec; ++i) hw[i] = 0.0001f * static_cast<float>(i % 17);
   check(cudaMemcpy(w, hw.data(), wBytes, cudaMemcpyHostToDevice), "H2D w");
-  check(cudaMemset(kv, 0, kvBytes), "memset kv");
+  std::vector<float> hkv(kVec);
+  for (int i = 0; i < kVec; ++i) hkv[i] = 0.001f * static_cast<float>(i % 23);
+  check(cudaMemcpy(kv, hkv.data(), kvBytes, cudaMemcpyHostToDevice), "H2D kv");
 
   Ledger ledger(LedgerId{0x43554441ULL, 0x1});  // "CUDA"+1
   const TenantId T{0x99, 0x1};
@@ -174,14 +177,58 @@ int main() {
   check(cudaMalloc(&out, outBytes), "cudaMalloc out");
   net_allocs++;
 
+  // Every reported execution runs on the device, is timed there and has its
+  // result compared with the CPU's.
+  std::vector<float> hx(kVec, 0.0f);
+  for (int i = 0; i < kVec; ++i) hx[i] = 0.0005f * static_cast<float>(i);
+  const float prefill_ref = host_reference(hw, hx, kMat, kVec);
+  const float decode_ref = host_reference(hw, hkv, 1, kVec);
+  cudaEvent_t e0, e1;
+  check(cudaEventCreate(&e0), "event0");
+  check(cudaEventCreate(&e1), "event1");
+  bool verified = true;
+  auto elapsed_ns = [&](const char* what) {
+    check(cudaEventSynchronize(e1), "sync e1");
+    float ms = 0.0f;
+    check(cudaEventElapsedTime(&ms, e0, e1), what);
+    return static_cast<std::uint64_t>(ms * 1e6f);
+  };
+  auto verify = [&](const char* what, float got, float want) {
+    const bool ok = std::fabs(got - want) < 1e-2f * std::fabs(want);
+    std::cout << what << " cpu-ref " << (ok ? "PASS" : "FAIL") << " (" << got << " vs " << want << ")\n";
+    verified = verified && ok;
+  };
+  auto run_prefill = [&](const char* who) {
+    check(cudaMemset(out, 0, outBytes), "memset out");
+    check(cudaEventRecord(e0, 0), "record0");
+    prefill_kernel<<<(kMat + 127) / 128, 128>>>(w, x, out, kMat, kVec);
+    check(cudaGetLastError(), "prefill launch");
+    check(cudaEventRecord(e1, 0), "record1");
+    const std::uint64_t ns = elapsed_ns("elapsed prefill");
+    float got = 0.0f;
+    check(cudaMemcpy(&got, out + (kMat - 1), sizeof(got), cudaMemcpyDeviceToHost), "D2H prefill");
+    verify(who, got, prefill_ref);
+    return ns;
+  };
+  auto run_decode = [&](const char* who) {
+    check(cudaMemset(out, 0, outBytes), "memset out");
+    check(cudaEventRecord(e0, 0), "record0b");
+    decode_kernel<<<1, 128>>>(w, kv, out, kVec);
+    check(cudaGetLastError(), "decode launch");
+    check(cudaEventRecord(e1, 0), "record1b");
+    const std::uint64_t ns = elapsed_ns("elapsed decode");
+    float got = 0.0f;
+    check(cudaMemcpy(&got, out, sizeof(got), cudaMemcpyDeviceToHost), "D2H decode");
+    verify(who, got, decode_ref);
+    return ns;
+  };
+
   // ---------------- REQUEST A : cold path ----------------
   const RequestId RA{0x1001, 0x1};
   const AttemptId AA{0x2001, 0x1};
   const RequestGeneration RGA(1);
   const AttemptGeneration AGA(1);
   const DispatchId DA{0x3001, 0x1};
-  std::vector<float> hx(kVec, 0.0f);
-  for (int i = 0; i < kVec; ++i) hx[i] = 0.0005f * static_cast<float>(i);
 
   ledger.append(make_entry(++seq, RA, AA, RGA, AGA, EventKind::RequestStart,
                            ResourceKind::Generic, 0.0, Unit::Count,
@@ -195,30 +242,13 @@ int main() {
                            ResourceKind::Transfer, static_cast<double>(xBytes),
                            Unit::Bytes, Provenance::Measured, false, now, 0, DA));
 
-  cudaEvent_t e0, e1;
-  check(cudaEventCreate(&e0), "event0");
-  check(cudaEventCreate(&e1), "event1");
-  check(cudaEventRecord(e0, 0), "record0");
-  prefill_kernel<<<(kMat + 127) / 128, 128>>>(w, x, out, kMat, kVec);
-  check(cudaGetLastError(), "prefill launch");
-  check(cudaEventRecord(e1, 0), "record1");
-  check(cudaEventSynchronize(e1), "sync e1");
-  float msA = 0.0f;
-  check(cudaEventElapsedTime(&msA, e0, e1), "elapsed prefill");
-  const std::uint64_t prefill_ns = static_cast<std::uint64_t>(msA * 1e6f);
+  const std::uint64_t prefill_ns = run_prefill("A prefill");
   tick(prefill_ns);
   ledger.append(make_entry(++seq, RA, AA, RGA, AGA, EventKind::Prefill,
                            ResourceKind::Compute, prefill_ns / 1e9, Unit::Seconds,
                            Provenance::Measured, true, now - prefill_ns, now, DA));
 
-  check(cudaEventRecord(e0, 0), "record0b");
-  decode_kernel<<<1, 128>>>(w, kv, out, kVec);
-  check(cudaGetLastError(), "decode launch");
-  check(cudaEventRecord(e1, 0), "record1b");
-  check(cudaEventSynchronize(e1), "sync e1b");
-  float msB = 0.0f;
-  check(cudaEventElapsedTime(&msB, e0, e1), "elapsed decode");
-  const std::uint64_t decode_ns = static_cast<std::uint64_t>(msB * 1e6f);
+  const std::uint64_t decode_ns = run_decode("A decode");
   tick(decode_ns);
   ledger.append(make_entry(++seq, RA, AA, RGA, AGA, EventKind::Decode,
                            ResourceKind::Compute, decode_ns / 1e9, Unit::Seconds,
@@ -237,22 +267,12 @@ int main() {
                            ResourceKind::Transfer, static_cast<double>(outBytes),
                            Unit::Bytes, Provenance::Measured, false, now, 0, DA));
 
-  // CPU-reference verification.
-  const float ref = host_reference(hw, hx, kMat, kVec);
-  const bool verified = std::fabs(outv[kMat - 1] - ref) < 1e-2f;
-  std::cout << "A cpu-ref " << (verified ? "PASS" : "FAIL") << " ("
-            << outv[kMat - 1] << " vs " << ref << ")\n";
-
   ledger.append(make_entry(++seq, RA, AA, RGA, AGA, EventKind::Release,
                            ResourceKind::Memory, 1.0, Unit::Count,
                            Provenance::Measured, false, tick(0), 0, DA));
   ledger.append(make_entry(++seq, RA, AA, RGA, AGA, EventKind::RequestEnd,
                            ResourceKind::Generic, 0.0, Unit::Count,
                            Provenance::Measured, false, now, 0, DA));
-
-  // free request A temporaries (they are stable buffers, freed at end)
-  check(cudaEventDestroy(e0), "destroy0");
-  check(cudaEventDestroy(e1), "destroy1");
 
   // ---------------- REQUEST B : warm / reuse path ----------------
   const RequestId RB{0x1002, 0x1};
@@ -271,7 +291,7 @@ int main() {
                            ResourceKind::Cache, 1.0, Unit::Count,
                            Provenance::Measured, false, now, 0, DB));
   const std::uint64_t bds = now;
-  const std::uint64_t bde = tick(100000);
+  const std::uint64_t bde = tick(run_decode("B decode"));
   ledger.append(make_entry(++seq, RB, AB, RGA, AGA, EventKind::Decode,
                            ResourceKind::Compute, 32.0, Unit::Count,
                            Provenance::Measured, true, bds, bde, DB));
@@ -291,9 +311,10 @@ int main() {
                            ResourceKind::Generic, 0.0, Unit::Count,
                            Provenance::Measured, false, now, 0, DC));
   const std::uint64_t a1s = now;
-  const std::uint64_t a1e = tick(50000000);
+  const std::uint64_t c1_ns = run_prefill("C attempt 1 prefill");
+  const std::uint64_t a1e = tick(c1_ns);
   ledger.append(make_entry(++seq, RC, AC1, RGA, ACG1, EventKind::Prefill,
-                           ResourceKind::Compute, 0.05, Unit::Seconds,
+                           ResourceKind::Compute, c1_ns / 1e9, Unit::Seconds,
                            Provenance::Measured, true, a1s, a1e, DC));
   ledger.append(make_entry(++seq, RC, AC1, RGA, ACG1, EventKind::Failure,
                            ResourceKind::Generic, 0.0, Unit::Count,
@@ -306,18 +327,22 @@ int main() {
                            ResourceKind::Generic, 0.0, Unit::Count,
                            Provenance::Measured, false, now, 0, DC));
   const std::uint64_t a2s = now;
-  const std::uint64_t a2e = tick(50000000);
+  const std::uint64_t c2_ns = run_prefill("C attempt 2 prefill");
+  const std::uint64_t a2e = tick(c2_ns);
   ledger.append(make_entry(++seq, RC, AC2, RGA, ACG2, EventKind::Prefill,
-                           ResourceKind::Compute, 0.05, Unit::Seconds,
+                           ResourceKind::Compute, c2_ns / 1e9, Unit::Seconds,
                            Provenance::Measured, true, a2s, a2e, DC));
   const std::uint64_t a2ds = now;
-  const std::uint64_t a2de = tick(40000);
+  const std::uint64_t a2de = tick(run_decode("C attempt 2 decode"));
   ledger.append(make_entry(++seq, RC, AC2, RGA, ACG2, EventKind::Decode,
                            ResourceKind::Compute, 16.0, Unit::Count,
                            Provenance::Measured, true, a2ds, a2de, DC));
   ledger.append(make_entry(++seq, RC, AC2, RGA, ACG2, EventKind::RequestEnd,
                            ResourceKind::Generic, 0.0, Unit::Count,
                            Provenance::Measured, false, now, 0, DC));
+
+  check(cudaEventDestroy(e0), "destroy0");
+  check(cudaEventDestroy(e1), "destroy1");
 
   // ---------------- baseline cleanup ----------------
   // free request temporaries (x, out) and the persistent workspace/kv.
@@ -356,7 +381,7 @@ int main() {
   const bool a_ok = accA.completed && accA.gpu_active_s.value > 0.0 && accA.generated_tokens == 32;
   const bool b_ok = accB.completed && accB.kv_reuse.value > 0.0 && accB.reuse_avoided_work.value > 0.0
                     && accB.prefill_s.value == 0.0;  // warm path: no prefill
-  const bool c_ok = accC.completed && accC.retries == 1 && accC.failed_attempt_work.value == 0.05 &&
+  const bool c_ok = accC.completed && accC.retries == 1 && c1_ns > 0 && accC.failed_attempt_work.value == static_cast<double>(c1_ns) / 1e9 &&
                     accC.attempt_count == 2 && accC.generated_tokens == 16;
 
   std::cout << "A cold: completed=" << accA.completed << " gpu_s=" << accA.gpu_active_s.value
@@ -370,6 +395,8 @@ int main() {
 
   const bool all_ok = baseline && a_ok && b_ok && c_ok && verified;
   std::cout << "CUDA_PROOF " << (all_ok ? "PASS" : "FAIL") << "\n";
+  std::cout.flush();
+  std::fflush(stdout);
   check(cudaDeviceReset(), "deviceReset");
   return all_ok ? 0 : 1;
 }

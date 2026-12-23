@@ -2,6 +2,7 @@
 
 #include <map>
 #include <set>
+#include <stdexcept>
 
 namespace iledger {
 
@@ -19,6 +20,7 @@ std::vector<LedgerEntry> query_ledger(const std::vector<LedgerEntry>& entries,
     if (q.device && !(e.device == *q.device)) continue;
     if (q.event_kind && !(e.event_kind == *q.event_kind)) continue;
     if (q.resource_kind && !(e.resource_kind == *q.resource_kind)) continue;
+    if (q.pricing_policy && (!e.has_pricing_policy || !(e.pricing_policy == *q.pricing_policy))) continue;
     if (q.start_ns && (e.start_ts_ns < *q.start_ns)) continue;
     if (q.end_ns && (e.start_ts_ns > *q.end_ns)) continue;
     if (q.batch) {
@@ -46,20 +48,21 @@ std::vector<RequestId> distinct_requests(const std::vector<LedgerEntry>& entries
 
 std::vector<std::pair<RequestId, std::vector<LedgerEntry>>>
 group_by_request(const std::vector<LedgerEntry>& entries) {
-  std::set<RequestId> order;
   std::map<RequestId, std::vector<LedgerEntry>> m;
   for (const auto& e : entries) {
-    if (e.request.is_zero()) continue;
-    order.insert(e.request);
-    m[e.request].push_back(e);
+    if (!e.request.is_zero()) m[e.request].push_back(e);
   }
   std::vector<std::pair<RequestId, std::vector<LedgerEntry>>> out;
-  for (const auto& req : order) out.push_back({req, m[req]});
+  for (const auto& req : distinct_requests(entries)) out.push_back({req, std::move(m[req])});
   return out;
 }
 
-Aggregate aggregate_accounts(const std::vector<RequestAccount>& accounts) {
+Aggregate aggregate_accounts(const std::vector<RequestAccount>& accounts,
+                             const std::vector<CostResult>& costs) {
+  if (!costs.empty() && costs.size() != accounts.size())
+    throw std::invalid_argument("one cost per account is needed");
   Aggregate a;
+  for (const auto& c : costs) a.total_cost += c.total();
   a.requests = accounts.size();
   double waste_sum = 0.0, reuse_sum = 0.0;
   for (const auto& acc : accounts) {
@@ -74,6 +77,7 @@ Aggregate aggregate_accounts(const std::vector<RequestAccount>& accounts) {
     a.avoided_work += acc.reuse_avoided_work.value + acc.reused_work.value;
   }
   const double n = accounts.empty() ? 1.0 : static_cast<double>(accounts.size());
+  a.cost_per_request = a.total_cost / n;
   a.gpu_seconds_per_request = a.total_gpu_s / n;
   a.kv_bytes_per_request = a.kv_bytes_per_request / n;
   a.transfer_bytes_per_request = a.transfer_bytes_per_request / n;

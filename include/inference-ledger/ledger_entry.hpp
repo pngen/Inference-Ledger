@@ -105,6 +105,11 @@ struct LedgerEntry {
   }
 };
 
+// Whether the ledger may store a record: known enums, a finite quantity that
+// is negative only in a cost adjustment, an integral count, and an interval
+// that does not end before it starts.
+bool entry_content_is_valid(const LedgerEntry& e);
+
 // Compute an entry's stable identity from its content fields when an explicit
 // id is not supplied by the producer. This gives idempotent replay a canonical
 // basis: the same event always maps to the same LedgerEntryId.

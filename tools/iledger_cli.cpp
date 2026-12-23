@@ -1,12 +1,15 @@
 // iledger_cli.cpp
 // Command-line interface for Inference Ledger.
 // Apache License 2.0. Copyright 2026 Summon Software Labs.
+#include <charconv>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <map>
-#include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "inference-ledger/batch.hpp"
@@ -22,11 +25,32 @@ using namespace iledger;
 
 namespace {
 
+// The shortest text that reads back as exactly this value.
 std::string f2(double v) {
-  std::ostringstream os;
-  os.precision(6);
-  os << v;
-  return os.str();
+  char buf[64];
+  const auto r = std::to_chars(buf, buf + sizeof(buf), v);
+  return std::string(buf, r.ptr);
+}
+
+template <typename Id>
+Id parse_or_exit(const char* text) {
+  const auto id = Id::parse(text);
+  if (!id) {
+    std::cerr << "bad id " << text << "\n";
+    std::exit(2);
+  }
+  return *id;
+}
+
+// The account of a request, which has to be in the ledger.
+RequestAccount account_or_exit(const std::vector<LedgerEntry>& snap, const char* text) {
+  const auto req = parse_or_exit<RequestId>(text);
+  const RequestAccount acc = reconcile_request(query_ledger(snap, {.request = req}), req);
+  if (acc.reconcile.entries == 0) {
+    std::cerr << "no entries for request " << text << "\n";
+    std::exit(1);
+  }
+  return acc;
 }
 
 void print_account_text(const RequestAccount& a) {
@@ -66,15 +90,6 @@ void print_account_text(const RequestAccount& a) {
   std::cout << "  reuse_credit " << f2(a.reuse_credit()) << "\n";
 }
 
-std::string json_escape(const std::string& s) {
-  std::string o;
-  for (char c : s) {
-    if (c == '"' || c == '\\') o += '\\', o += c;
-    else o += c;
-  }
-  return o;
-}
-
 void print_account_json(const RequestAccount& a) {
   std::cout << "{\n";
   std::cout << "  \"request\":\"" << a.request.to_string() << "\",\n";
@@ -98,21 +113,35 @@ PricingPolicy load_policy(const std::string& path) {
   PricingPolicy p;
   p.currency = "usd";
   p.generation = 1;
+  const std::map<std::string, double*> rates = {
+      {"gpu_per_second", &p.rates.gpu_per_second},
+      {"cpu_per_second", &p.rates.cpu_per_second},
+      {"memory_per_gib_second", &p.rates.memory_per_gib_second},
+      {"host_memory_per_gib_second", &p.rates.host_memory_per_gib_second},
+      {"pinned_memory_per_gib_second", &p.rates.pinned_memory_per_gib_second},
+      {"storage_per_gib_second", &p.rates.storage_per_gib_second},
+      {"transfer_per_gib", &p.rates.transfer_per_gib},
+      {"energy_per_kwh", &p.rates.energy_per_kwh},
+      {"persistent_cache_cost", &p.rates.persistent_cache_cost}};
+  auto refuse = [&](const std::string& why) {
+    std::cerr << "policy " << path << ": " << why << "\n";
+    std::exit(1);
+  };
   std::ifstream f(path);
+  if (!f) refuse("cannot open");
   std::string line;
   while (std::getline(f, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
     if (line.empty() || line[0] == '#') continue;
     const auto pos = line.find('=');
-    if (pos == std::string::npos) continue;
-    const std::string k = line.substr(0, pos);
-    const double v = std::stod(line.substr(pos + 1));
-    if (k == "gpu_per_second") p.rates.gpu_per_second = v;
-    else if (k == "cpu_per_second") p.rates.cpu_per_second = v;
-    else if (k == "memory_per_gib_second") p.rates.memory_per_gib_second = v;
-    else if (k == "transfer_per_gib") p.rates.transfer_per_gib = v;
-    else if (k == "energy_per_kwh") p.rates.energy_per_kwh = v;
-    else if (k == "persistent_cache_cost") p.rates.persistent_cache_cost = v;
-    else if (k == "currency") p.currency = line.substr(pos + 1);
+    if (pos == std::string::npos) refuse("no '=' in: " + line);
+    const std::string k = line.substr(0, pos), v = line.substr(pos + 1);
+    if (k == "currency") { p.currency = v; continue; }
+    if (k == "name") { p.name = v; continue; }
+    const auto rate = rates.find(k);
+    if (rate == rates.end()) refuse("unknown rate " + k);
+    const auto r = std::from_chars(v.data(), v.data() + v.size(), *rate->second);
+    if (r.ec != std::errc{} || r.ptr != v.data() + v.size() || !std::isfinite(*rate->second)) refuse("bad value for " + k + ": " + v);
   }
   p.id = PricingPolicyId{0xCAFE, 1};
   return p;
@@ -120,9 +149,7 @@ PricingPolicy load_policy(const std::string& path) {
 
 void cmd_cost(const std::vector<LedgerEntry>& snap, const std::string& reqhex,
               const PricingPolicy& policy) {
-  const auto req = RequestId::parse(reqhex);
-  if (!req) { std::cerr << "bad request id\n"; return; }
-  RequestAccount acc = reconcile_request(query_ledger(snap, {.request = *req}), *req);
+  const RequestAccount acc = account_or_exit(snap, reqhex.c_str());
   CostResult c = apply_pricing(acc, policy);
   std::cout << "cost for request " << reqhex << " (" << c.currency << ")\n";
   std::cout << "  useful_work    " << f2(c.useful_work_cost) << "\n";
@@ -130,12 +157,16 @@ void cmd_cost(const std::vector<LedgerEntry>& snap, const std::string& reqhex,
   std::cout << "  retry_cost     " << f2(c.retry_cost) << "\n";
   std::cout << "  cancelled_cost " << f2(c.cancelled_cost) << "\n";
   std::cout << "  rejected_spec  " << f2(c.rejected_spec_cost) << "\n";
+  std::cout << "  recomputed     " << f2(c.recomputed_cost) << "\n";
+  std::cout << "  cpu_compute    " << f2(c.cpu_compute_cost) << "\n";
   std::cout << "  residency_cost " << f2(c.residency_cost) << "\n";
+  std::cout << "  cache_cost     " << f2(c.storage_cache_cost) << "\n";
   std::cout << "  transfer_cost  " << f2(c.transfer_cost) << "\n";
   std::cout << "  energy_cost    " << f2(c.energy_cost) << "\n";
   std::cout << "  reuse_credit   " << f2(c.reuse_credit) << "\n";
   std::cout << "  total          " << f2(c.total()) << "\n";
   std::cout << "  reconciles     " << (c.reconciles() ? "yes" : "no") << "\n";
+  for (const auto& r : c.unbilled_rates) std::cout << "  not billed (not measured) " << r << "\n";
 }
 
 }  // namespace
@@ -147,6 +178,7 @@ int main(int argc, char** argv) {
               << "  request <ledger> <request_id_hex> [--json]\n"
               << "  explain <ledger> <request_id_hex>\n"
               << "  attempt <ledger> <attempt_id_hex>\n"
+              << "  inspect <ledger> <entry_id_hex>\n"
               << "  tenant <ledger> <tenant_id_hex>\n"
               << "  model <ledger> <model_id_hex>\n"
               << "  batch <ledger> <batch_id_hex>\n"
@@ -208,11 +240,29 @@ int main(int argc, char** argv) {
     }
     return 0;
   }
+  if (cmd == "attempt" || cmd == "inspect") {
+    if (argc < 4) { std::cerr << "need id\n"; return 2; }
+    std::size_t n = 0;
+    for (const auto& e : snap) {
+      if (cmd == "attempt" ? e.attempt != parse_or_exit<AttemptId>(argv[3])
+                           : e.id != parse_or_exit<LedgerEntryId>(argv[3])) continue;
+      ++n;
+      std::cout << e.id.to_string() << " " << event_kind_name(e.event_kind)
+                << " " << resource_kind_name(e.resource_kind) << " "
+                << f2(e.quantity.value) << " " << unit_name(e.quantity.unit)
+                << " [" << provenance_name(e.quantity.provenance) << "] req="
+                << e.request.to_string() << " attempt=" << e.attempt.to_string()
+                << " worker=" << e.worker.to_string() << " start_ns=" << e.start_ts_ns;
+      if (e.has_end) std::cout << " end_ns=" << e.end_ts_ns;
+      std::cout << "\n";
+    }
+    if (n == 0) { std::cerr << "no entries for " << cmd << " " << argv[3] << "\n"; return 1; }
+    return 0;
+  }
   if (cmd == "explain") {
     if (argc < 4) { std::cerr << "need request id\n"; return 2; }
-    const auto req = RequestId::parse(argv[3]);
-    RequestAccount acc = reconcile_request(query_ledger(snap, {.request = *req}), *req);
-    std::cout << "EXPLAIN request " << req->to_string() << "\n";
+    const RequestAccount acc = account_or_exit(snap, argv[3]);
+    std::cout << "EXPLAIN request " << acc.request.to_string() << "\n";
     std::cout << "  consumed:  gpu_active_s=" << f2(acc.gpu_active_s.value)
               << " kv_alloc=" << f2(acc.kv_allocated.value)
               << " transfer=" << f2(acc.h2d_bytes.value + acc.d2h_bytes.value) << "B\n";
@@ -229,27 +279,28 @@ int main(int argc, char** argv) {
               << " (derived/estimated)\n";
     std::cout << "  provenance: aggregate=derived from " << acc.reconcile.entries
               << " entries across " << acc.attempt_count << " attempt(s) via worker "
-              << (snap.empty() ? std::string("?") : snap.front().worker.to_string()) << "\n";
+              << query_ledger(snap, {.request = acc.request}).front().worker.to_string() << "\n";
     std::cout << "  shared-cost policy: not applied at the request level (see batch)\n";
     return 0;
   }
   if (cmd == "request") {
     if (argc < 4) { std::cerr << "need request id\n"; return 2; }
-    const auto req = RequestId::parse(argv[3]);
-    if (!req) { std::cerr << "bad request id\n"; return 2; }
-    RequestAccount acc = reconcile_request(query_ledger(snap, {.request = *req}), *req);
+    const RequestAccount acc = account_or_exit(snap, argv[3]);
     const bool json = (argc > 4 && std::string(argv[4]) == "--json");
     if (json) print_account_json(acc); else print_account_text(acc);
     return 0;
   }
   if (cmd == "resources") {
-    std::map<ResourceKind, double> bykind;
+    // Bytes and counts are different quantities and are not added up.
+    const std::string only = (argc > 4 && std::string(argv[3]) == "--resource") ? argv[4] : "";
+    std::map<std::pair<ResourceKind, Unit>, double> bykind;
     for (const auto& e : snap) {
+      if (!only.empty() && only != resource_kind_name(e.resource_kind)) continue;
       if (e.quantity.unit == Unit::Bytes || e.quantity.unit == Unit::Count)
-        bykind[e.resource_kind] += e.quantity.value;
+        bykind[{e.resource_kind, e.quantity.unit}] += e.quantity.value;
     }
     for (const auto& kv : bykind) {
-      std::cout << resource_kind_name(kv.first) << " " << f2(kv.second) << "\n";
+      std::cout << resource_kind_name(kv.first.first) << " " << f2(kv.second) << " " << unit_name(kv.first.second) << "\n";
     }
     return 0;
   }
@@ -257,14 +308,14 @@ int main(int argc, char** argv) {
     if (argc < 4) { std::cerr << "need id\n"; return 2; }
     std::vector<LedgerEntry> es;
     if (cmd == "tenant") {
-      const auto id = TenantId::parse(argv[3]);
-      for (const auto& e : snap) if (e.tenant == *id) es.push_back(e);
+      const auto id = parse_or_exit<TenantId>(argv[3]);
+      for (const auto& e : snap) if (e.tenant == id) es.push_back(e);
     } else if (cmd == "model") {
-      const auto id = ModelId::parse(argv[3]);
-      for (const auto& e : snap) if (e.model == *id) es.push_back(e);
+      const auto id = parse_or_exit<ModelId>(argv[3]);
+      for (const auto& e : snap) if (e.model == id) es.push_back(e);
     } else {
-      const auto id = DeviceId::parse(argv[3]);
-      for (const auto& e : snap) if (e.device == *id) es.push_back(e);
+      const auto id = parse_or_exit<DeviceId>(argv[3]);
+      for (const auto& e : snap) if (e.device == id) es.push_back(e);
     }
     std::cout << cmd << " " << argv[3] << ": " << es.size() << " entries\n";
     for (const auto& req : distinct_requests(es)) {
@@ -276,8 +327,7 @@ int main(int argc, char** argv) {
   }
   if (cmd == "batch") {
     if (argc < 4) { std::cerr << "need batch id\n"; return 2; }
-    const auto b = BatchId::parse(argv[3]);
-    BatchAccount ba = reconcile_batch(snap, *b);
+    BatchAccount ba = reconcile_batch(snap, parse_or_exit<BatchId>(argv[3]));
     std::cout << "batch " << argv[3] << ": " << ba.members.size() << " members\n";
     std::cout << "  exec_s " << f2(ba.total_execution_s) << " tokens "
               << f2(ba.total_generated_tokens) << " partial " << ba.partial_completion << "\n";
@@ -291,8 +341,7 @@ int main(int argc, char** argv) {
   }
   if (cmd == "waste" || cmd == "reuse") {
     if (argc < 4) { std::cerr << "need request id\n"; return 2; }
-    const auto req = RequestId::parse(argv[3]);
-    RequestAccount acc = reconcile_request(query_ledger(snap, {.request = *req}), *req);
+    const RequestAccount acc = account_or_exit(snap, argv[3]);
     if (cmd == "waste") {
       std::cout << "waste for " << argv[3] << "\n";
       std::cout << "  failed_work_s     " << f2(acc.failed_attempt_work.value) << "\n";
@@ -313,10 +362,8 @@ int main(int argc, char** argv) {
   }
   if (cmd == "compare") {
     if (argc < 5) { std::cerr << "need reqA reqB\n"; return 2; }
-    const auto ra = RequestId::parse(argv[3]);
-    const auto rb = RequestId::parse(argv[4]);
-    RequestAccount a = reconcile_request(query_ledger(snap, {.request = *ra}), *ra);
-    RequestAccount b = reconcile_request(query_ledger(snap, {.request = *rb}), *rb);
+    const RequestAccount a = account_or_exit(snap, argv[3]);
+    const RequestAccount b = account_or_exit(snap, argv[4]);
     std::cout << "compare " << argv[3] << " vs " << argv[4] << "\n";
     std::cout << "  gpu_s        " << f2(a.gpu_active_s.value) << " vs " << f2(b.gpu_active_s.value) << "\n";
     std::cout << "  tokens       " << a.generated_tokens << " vs " << b.generated_tokens << "\n";
@@ -325,6 +372,10 @@ int main(int argc, char** argv) {
     std::cout << "  retries      " << a.retries << " vs " << b.retries << "\n";
     std::cout << "  waste_ratio  " << f2(a.waste_ratio()) << " vs " << f2(b.waste_ratio()) << "\n";
     std::cout << "  reuse_credit " << f2(a.reuse_credit()) << " vs " << f2(b.reuse_credit()) << "\n";
+    if (argc > 6 && std::string(argv[5]) == "--policy") {
+      const PricingPolicy p = load_policy(argv[6]);
+      std::cout << "  cost         " << f2(apply_pricing(a, p).total()) << " vs " << f2(apply_pricing(b, p).total()) << " " << p.currency << "\n";
+    }
     return 0;
   }
   if (cmd == "snapshot" || cmd == "save") {

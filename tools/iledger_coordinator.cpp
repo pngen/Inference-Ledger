@@ -40,16 +40,16 @@ int main(int argc, char** argv) {
     if (line == "SHUTDOWN") break;
   }
 
+  // Stop first: what is acknowledged until then belongs in the file.
+  coord.stop();
   const auto snap = coord.ledger().snapshot();
   LedgerFingerprint fp = ledger_fingerprint(snap);
   if (!LedgerStore::save_snapshot(snap, lid, ledger_path, err)) {
     std::cerr << "save: " << err << "\n";
-    coord.stop();
     return 1;
   }
   std::cout << "COORD_STOPPED " << snap.size() << " " << fp.to_string() << "\n";
   std::cout.flush();
-  coord.stop();
   network_cleanup();
   return 0;
 }

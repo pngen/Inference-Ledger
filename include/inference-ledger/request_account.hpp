@@ -108,6 +108,8 @@ struct RequestAccount {
   std::uint64_t retries = 0;
   Quantity failed_attempt_work{};   // seconds of failed-attempt execution
   Quantity cancelled_work{};        // seconds of cancelled execution
+  Quantity failed_cpu_work{};       // the CPU part of failed_attempt_work
+  Quantity cancelled_cpu_work{};    // the CPU part of cancelled_work
   Quantity recomputed_work{};       // seconds recomputed
   Quantity reuse_avoided_work{};    // seconds avoided (derived/estimated)
   Quantity reused_work{};           // seconds satisfied by reuse
@@ -127,7 +129,7 @@ struct RequestAccount {
   bool completed = false;
   bool cancelled = false;
   bool failed = false;
-  std::string terminal_outcome;  // "completed" | "cancelled" | "failed"
+  std::string terminal_outcome;  // "completed" | "cancelled" | "failed" | "incomplete" (still running) | "unknown" (no entries)
 
   // --- provenance / metadata ---
   std::size_t attempt_count = 0;
